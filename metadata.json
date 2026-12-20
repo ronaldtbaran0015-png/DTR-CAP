@@ -1,0 +1,6 @@
+{
+  "name": "CAPT.DTR — Employee Attendance & DTR System",
+  "description": "Production-ready employee timekeeping platform with a rotating-QR attendance kiosk, geofenced pose-verified mobile app, HR live monitoring dashboard, and configurable DTR/timesheet exports.",
+  "requestFramePermissions": ["camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
