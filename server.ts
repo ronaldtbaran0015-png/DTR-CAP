@@ -10,7 +10,8 @@ import { createUserAvatarSvg, db, getOrCreateSecret, hashPassword, hashPin, init
 import { calculateTimesheets } from './src/server/dtrCalculator.ts';
 import { computeExpectedDailyMinutes, parseDayArray, parseHHMM, resolveEffectiveScheduleForDate } from './src/server/scheduleResolver.ts';
 import { createDatabaseBackup, listBackups, resolveBackupFile, restoreBackup, validateBackup } from './src/server/backupService.ts';
-import { hydrateFromSupabase, pullUpdatesFromSupabase, pushChangesToSupabase, scheduleSupabaseSync } from './src/server/supabaseSync.ts';
+import { checkSupabaseConnection, hydrateFromSupabase, isSupabaseSyncEnabled, pullUpdatesFromSupabase, pushChangesToSupabase, scheduleSupabaseSync } from './src/server/supabaseSync.ts';
+import { isResendConfigured, sendPasswordResetEmail } from './src/server/email.ts';
 import type { AuthUser, UserRole } from './src/types/dtr.ts';
 
 initializeDatabase();
@@ -234,7 +235,7 @@ interface AuthedRequest extends Request {
   authUser?: AuthUser;
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Authentication required' });
@@ -246,7 +247,11 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'Session expired or invalid' });
     return;
   }
-  const user = getAuthUserByProfileId(decoded.sub);
+  let user = getAuthUserByProfileId(decoded.sub);
+  if (!user) {
+    await pullUpdatesFromSupabase(true);
+    user = getAuthUserByProfileId(decoded.sub);
+  }
   if (!user || user.companyId !== decoded.cid) {
     res.status(401).json({ error: 'Account inactive or session invalid' });
     return;
@@ -361,6 +366,12 @@ async function startServer() {
     });
   });
 
+  // Safe diagnostic endpoint (returns booleans/counts only — never secrets or URLs)
+  app.get('/api/system/storage-check', async (_req, res) => {
+    const status = await checkSupabaseConnection();
+    res.json(status);
+  });
+
   // ---------------- MULTI-COMPANY LOOKUP, REGISTRATION & AUTH ----------------
   app.get('/api/companies/lookup', async (req, res) => {
     const code = String(req.query.code || '').trim().toUpperCase();
@@ -384,7 +395,40 @@ async function startServer() {
     res.json({ found: true, companyCode: comp.company_code, name: comp.name });
   });
 
-  app.post('/api/companies/register', (req, res) => {
+  function isValidProvisioningKey(provided: string | undefined): boolean {
+    const configured = (process.env.COMPANY_PROVISIONING_KEY || '').trim();
+    if (!configured || !provided) return false;
+    const expectedBuf = Buffer.from(configured, 'utf8');
+    const providedBuf = Buffer.from(String(provided).trim(), 'utf8');
+    if (expectedBuf.length !== providedBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, providedBuf);
+  }
+
+  app.get('/api/companies/registration-status', async (_req, res) => {
+    let row = db.prepare('SELECT COUNT(*) as cnt FROM companies WHERE is_active = 1').get() as { cnt: number };
+    if ((!row || row.cnt === 0) && isSupabaseSyncEnabled()) {
+      await pullUpdatesFromSupabase(true);
+      row = db.prepare('SELECT COUNT(*) as cnt FROM companies WHERE is_active = 1').get() as { cnt: number };
+    }
+    const allowSelfRegistration = !row || row.cnt === 0;
+    res.json({
+      allowSelfRegistration,
+      setupRequired: allowSelfRegistration,
+    });
+  });
+
+  app.post('/api/companies/register', async (req, res) => {
+    const suppliedProvKey = typeof req.headers['x-provisioning-key'] === 'string' ? req.headers['x-provisioning-key'] : undefined;
+    const hasValidProvKey = isValidProvisioningKey(suppliedProvKey);
+
+    // Ensure cloud state is checked before deciding whether initial setup is allowed
+    if (!hasValidProvKey && isSupabaseSyncEnabled()) {
+      const preCheck = db.prepare('SELECT COUNT(*) as cnt FROM companies WHERE is_active = 1').get() as { cnt: number };
+      if (!preCheck || preCheck.cnt === 0) {
+        await pullUpdatesFromSupabase(true);
+      }
+    }
+
     const { companyName, companyCode, branchName, branchAddress, branchLatitude, branchLongitude, geofenceRadiusMeters, fullName, email, password } = req.body || {};
     const trimmedCompany = String(companyName || '').trim();
     const normalizedCode = String(companyCode || '').trim().toUpperCase();
@@ -425,6 +469,17 @@ async function startServer() {
 
     try {
       db.exec('BEGIN IMMEDIATE');
+      const activeCount = db
+        .prepare('SELECT COUNT(*) as cnt FROM companies WHERE is_active = 1')
+        .get() as { cnt: number };
+      if (activeCount && activeCount.cnt > 0 && !hasValidProvKey) {
+        db.exec('ROLLBACK');
+        res.status(403).json({
+          error: 'Public company registration is locked because a company workspace is already registered. Sign in with your Company Code, or contact your System Admin.',
+        });
+        return;
+      }
+
       const dupCode = db
         .prepare('SELECT id FROM companies WHERE UPPER(company_code) = ?')
         .get(normalizedCode);
@@ -457,7 +512,12 @@ async function startServer() {
         pid,
         trimmedName,
         companyId,
-        JSON.stringify({ companyCode: normalizedCode, companyName: trimmedCompany, adminEmail: trimmedEmail })
+        JSON.stringify({
+          companyCode: normalizedCode,
+          companyName: trimmedCompany,
+          adminEmail: trimmedEmail,
+          registrationMode: hasValidProvKey ? 'provisioning_key' : 'initial_setup',
+        })
       );
 
       db.exec('COMMIT');
@@ -482,8 +542,22 @@ async function startServer() {
       res.status(500).json({ error: 'Failed to load created System Admin session' });
       return;
     }
-    // Persist the new company and System Admin immediately before responding
-    void pushChangesToSupabase();
+    // Persist the new company and System Admin immediately and surface real Supabase errors
+    if (isSupabaseSyncEnabled()) {
+      const syncResult = await pushChangesToSupabase();
+      if (!syncResult.ok) {
+        try {
+          db.prepare('PRAGMA foreign_keys = ON;').run();
+          db.prepare('DELETE FROM companies WHERE id = ?').run(companyId);
+        } catch {
+          // ignore cleanup failure
+        }
+        res.status(502).json({
+          error: syncResult.error || 'Failed to save your company workspace to Supabase. Please check your Supabase setup and try again.',
+        });
+        return;
+      }
+    }
     const token = createSessionToken(user);
     res.status(201).json({ token, user });
   });
@@ -530,56 +604,183 @@ async function startServer() {
     res.json({ token, user });
   });
 
-  app.post('/api/auth/request-reset', (req, res) => {
+  const resetEmailCooldowns = new Map<string, number>();
+  const resetIpWindows = new Map<string, { count: number; windowStart: number }>();
+  const resetVerifyAttempts = new Map<string, { count: number; windowStart: number }>();
+  const RESET_COOLDOWN_MS = 60 * 1000;
+  const RESET_WINDOW_MS = 15 * 60 * 1000;
+  const RESET_MAX_IP_PER_WINDOW = 10;
+  const RESET_MAX_VERIFY_ATTEMPTS = 5;
+
+  function hashResetCode(code: string): string {
+    return crypto.createHash('sha256').update(code.trim()).digest('hex');
+  }
+
+  function verifyResetCode(submitted: string, storedHash: string | null | undefined): boolean {
+    if (!storedHash || !/^\d{6}$/.test(submitted.trim())) return false;
+    const candidateHex = hashResetCode(submitted);
+    const a = Buffer.from(candidateHex, 'hex');
+    const b = Buffer.from(storedHash, 'hex');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  app.post('/api/auth/request-reset', async (req, res) => {
     const { companyCode, email } = req.body || {};
     const normalizedCode = String(companyCode || '').trim().toUpperCase();
-    if (!normalizedCode || !email) {
-      res.status(400).json({ error: 'Company Code and email are required' });
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+
+    if (!normalizedCode || !normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      res.status(400).json({ error: 'Valid Company Code and email are required' });
       return;
     }
-    const company = db
-      .prepare('SELECT id FROM companies WHERE UPPER(company_code) = ? AND is_active = 1')
-      .get(normalizedCode) as { id: string } | undefined;
-    if (company) {
-      const row = db
-        .prepare('SELECT id FROM profiles WHERE company_id = ? AND LOWER(email) = LOWER(?)')
-        .get(company.id, String(email).trim()) as any;
-      if (row) {
-        const resetCode = String(crypto.randomInt(100000, 999999));
-        const expires = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-        db.prepare('UPDATE profiles SET reset_token = ?, reset_expires_at = ? WHERE id = ?').run(resetCode, expires, row.id);
+
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    const ipEntry = resetIpWindows.get(clientIp);
+    if (!ipEntry || now - ipEntry.windowStart > RESET_WINDOW_MS) {
+      resetIpWindows.set(clientIp, { count: 1, windowStart: now });
+    } else if (ipEntry.count >= RESET_MAX_IP_PER_WINDOW) {
+      res.status(429).json({ error: 'Too many recovery requests. Please wait 15 minutes and try again.' });
+      return;
+    } else {
+      ipEntry.count += 1;
+    }
+
+    if (!isResendConfigured()) {
+      res.json({
+        message: 'Email delivery is not configured yet. Please contact your System Administrator to reset your password under Users & Roles.',
+      });
+      return;
+    }
+
+    const genericSuccessMessage =
+      'If that account exists in the company workspace, a 6-digit recovery code has been sent to your email. Please check your inbox and spam folder.';
+
+    const accountKey = `${normalizedCode}:${normalizedEmail}`;
+    const lastSentAt = resetEmailCooldowns.get(accountKey);
+    if (lastSentAt && now - lastSentAt < RESET_COOLDOWN_MS) {
+      res.json({ message: genericSuccessMessage });
+      return;
+    }
+    resetEmailCooldowns.set(accountKey, now);
+
+    let company = db
+      .prepare('SELECT id, name, company_code FROM companies WHERE UPPER(company_code) = ? AND is_active = 1')
+      .get(normalizedCode) as { id: string; name: string; company_code: string } | undefined;
+    let row = company
+      ? (db
+          .prepare('SELECT id, email, full_name, is_active FROM profiles WHERE company_id = ? AND LOWER(email) = LOWER(?)')
+          .get(company.id, normalizedEmail) as { id: string; email: string; full_name: string; is_active: number } | undefined)
+      : undefined;
+
+    if (!company || !row) {
+      await pullUpdatesFromSupabase(true);
+      company = db
+        .prepare('SELECT id, name, company_code FROM companies WHERE UPPER(company_code) = ? AND is_active = 1')
+        .get(normalizedCode) as { id: string; name: string; company_code: string } | undefined;
+      row = company
+        ? (db
+            .prepare('SELECT id, email, full_name, is_active FROM profiles WHERE company_id = ? AND LOWER(email) = LOWER(?)')
+            .get(company.id, normalizedEmail) as { id: string; email: string; full_name: string; is_active: number } | undefined)
+        : undefined;
+    }
+
+    if (company && row && row.is_active) {
+      const resetCode = String(crypto.randomInt(100000, 1000000));
+      const expires = new Date(now + RESET_WINDOW_MS).toISOString();
+      db.prepare('UPDATE profiles SET reset_token = ?, reset_expires_at = ? WHERE id = ?').run(
+        hashResetCode(resetCode),
+        expires,
+        row.id
+      );
+      resetVerifyAttempts.delete(accountKey);
+      scheduleSupabaseSync();
+
+      const emailResult = await sendPasswordResetEmail({
+        to: row.email,
+        fullName: row.full_name,
+        companyName: company.name,
+        companyCode: company.company_code,
+        resetCode,
+        expiresInMinutes: 15,
+      });
+
+      if (!emailResult.sent) {
+        console.error('[Resend] Password recovery email failed:', emailResult.error);
       }
     }
-    res.json({
-      message: 'If that account exists in the company workspace, a password recovery token has been issued. Contact your System Administrator if email delivery is not configured.',
-    });
+
+    res.json({ message: genericSuccessMessage });
   });
 
-  app.post('/api/auth/reset-password', (req, res) => {
+  app.post('/api/auth/reset-password', async (req, res) => {
     const { companyCode, email, code, newPassword } = req.body || {};
     const normalizedCode = String(companyCode || '').trim().toUpperCase();
-    if (!normalizedCode || !email || !code || !newPassword || String(newPassword).length < 8) {
-      res.status(400).json({ error: 'Valid Company Code, email, recovery code, and 8+ character password required' });
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+    const submittedCode = String(code || '').trim();
+
+    if (!normalizedCode || !normalizedEmail || !submittedCode || !newPassword || String(newPassword).length < 8) {
+      res.status(400).json({ error: 'Valid Company Code, email, 6-digit recovery code, and 8+ character password required' });
       return;
     }
-    const company = db
+
+    const accountKey = `${normalizedCode}:${normalizedEmail}`;
+    const now = Date.now();
+    const attemptEntry = resetVerifyAttempts.get(accountKey);
+    if (attemptEntry && now - attemptEntry.windowStart <= RESET_WINDOW_MS && attemptEntry.count >= RESET_MAX_VERIFY_ATTEMPTS) {
+      res.status(429).json({ error: 'Too many invalid attempts. Please request a new recovery code.' });
+      return;
+    }
+
+    let company = db
       .prepare('SELECT id FROM companies WHERE UPPER(company_code) = ? AND is_active = 1')
       .get(normalizedCode) as { id: string } | undefined;
-    if (!company) {
-      res.status(400).json({ error: 'Invalid Company Code or recovery code' });
-      return;
+    let row = company
+      ? (db
+          .prepare('SELECT * FROM profiles WHERE company_id = ? AND LOWER(email) = LOWER(?)')
+          .get(company.id, normalizedEmail) as any)
+      : null;
+
+    if (!company || !row) {
+      await pullUpdatesFromSupabase(true);
+      company = db
+        .prepare('SELECT id FROM companies WHERE UPPER(company_code) = ? AND is_active = 1')
+        .get(normalizedCode) as { id: string } | undefined;
+      row = company
+        ? (db
+            .prepare('SELECT * FROM profiles WHERE company_id = ? AND LOWER(email) = LOWER(?)')
+            .get(company.id, normalizedEmail) as any)
+        : null;
     }
-    const row = db
-      .prepare('SELECT * FROM profiles WHERE company_id = ? AND LOWER(email) = LOWER(?)')
-      .get(company.id, String(email).trim()) as any;
-    if (!row || row.reset_token !== String(code).trim() || !row.reset_expires_at || new Date(row.reset_expires_at) < new Date()) {
+
+    if (!company || !row) {
       res.status(400).json({ error: 'Invalid or expired recovery code' });
       return;
     }
+
+    const expired = !row.reset_expires_at || new Date(row.reset_expires_at).getTime() < now;
+    if (expired || !verifyResetCode(submittedCode, row.reset_token)) {
+      const nextCount =
+        attemptEntry && now - attemptEntry.windowStart <= RESET_WINDOW_MS ? attemptEntry.count + 1 : 1;
+      resetVerifyAttempts.set(accountKey, {
+        count: nextCount,
+        windowStart: attemptEntry && now - attemptEntry.windowStart <= RESET_WINDOW_MS ? attemptEntry.windowStart : now,
+      });
+      if (nextCount >= RESET_MAX_VERIFY_ATTEMPTS) {
+        db.prepare('UPDATE profiles SET reset_token = NULL, reset_expires_at = NULL WHERE id = ?').run(row.id);
+        scheduleSupabaseSync();
+      }
+      res.status(400).json({ error: 'Invalid or expired recovery code' });
+      return;
+    }
+
+    resetVerifyAttempts.delete(accountKey);
     db.prepare('UPDATE profiles SET password_hash = ?, reset_token = NULL, reset_expires_at = NULL WHERE id = ?').run(
       hashPassword(String(newPassword)),
       row.id
     );
+    scheduleSupabaseSync();
     res.json({ message: 'Password updated successfully. You may now sign in.' });
   });
 

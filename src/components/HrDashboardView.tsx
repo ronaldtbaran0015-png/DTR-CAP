@@ -13,6 +13,7 @@ import { apiFetch, useRealtimeSocket, useServerClock } from '../lib/api.ts';
 import { HrInboxPanel } from './HrInboxPanel.tsx';
 import { HrTimesheetPanel } from './HrTimesheetPanel.tsx';
 import { HrOrgAndSystemPanel } from './HrOrgAndSystemPanel.tsx';
+import { BranchGeofenceMap } from './BranchGeofenceMap.tsx';
 import type { AuthUser, Branch, Department, Holiday, Kiosk, PayrollPeriod, PayrollPolicy, WorkSchedule } from '../types/dtr.ts';
 
 interface HrDashboardViewProps {
@@ -26,6 +27,10 @@ export const HrDashboardView: React.FC<HrDashboardViewProps> = ({ user }) => {
   const isManager = user.role === 'manager';
   const [section, setSection] = useState<HrSection>('live');
   const [branchFilter, setBranchFilter] = useState(isManager && user.branchId ? user.branchId : 'all');
+  const [orgTabTarget, setOrgTabTarget] = useState<{
+    tab: 'employees' | 'branches' | 'departments' | 'schedules' | 'holidays';
+    key: number;
+  }>({ tab: 'employees', key: 0 });
 
   const [stats, setStats] = useState({
     totalEmployees: 0,
@@ -428,6 +433,29 @@ export const HrDashboardView: React.FC<HrDashboardViewProps> = ({ user }) => {
                 )}
               </div>
             </div>
+
+            {/* Interactive HQ / Branch & Geofence Map */}
+            <BranchGeofenceMap
+              branches={visibleBranches}
+              selectedBranchId={isManager && user.branchId ? user.branchId : branchFilter}
+              title="Headquarter & Geofence Map"
+              subtitle="Exact GPS coordinates and allowed clock-in geofence range"
+              heightClassName="h-[300px] sm:h-[360px]"
+              headerAction={
+                (user.role === 'super_admin' || user.role === 'hr_admin') ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOrgTabTarget((prev) => ({ tab: 'branches', key: prev.key + 1 }));
+                      setSection('org');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-emerald-800 cursor-pointer"
+                  >
+                    Manage locations
+                  </button>
+                ) : null
+              }
+            />
           </>
         )}
 
@@ -454,6 +482,8 @@ export const HrDashboardView: React.FC<HrDashboardViewProps> = ({ user }) => {
             holidays={holidays}
             policy={policy}
             onRefreshOrg={loadOrgMetadata}
+            initialOrgTab={orgTabTarget.tab}
+            initialOrgTabKey={orgTabTarget.key}
           />
         )}
       </main>

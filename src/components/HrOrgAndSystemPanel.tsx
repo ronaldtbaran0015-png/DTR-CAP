@@ -16,6 +16,7 @@ import {
   Users,
 } from 'lucide-react';
 import { apiFetch, getMemorySessionToken } from '../lib/api.ts';
+import { BranchGeofenceMap } from './BranchGeofenceMap.tsx';
 import type {
   AuditLog,
   AuthUser,
@@ -40,6 +41,8 @@ interface HrOrgAndSystemPanelProps {
   holidays: Holiday[];
   policy: PayrollPolicy | null;
   onRefreshOrg: () => void;
+  initialOrgTab?: 'employees' | 'branches' | 'departments' | 'schedules' | 'holidays';
+  initialOrgTabKey?: number;
 }
 
 const ROLE_DISPLAY: Record<UserRole, string> = {
@@ -120,9 +123,19 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
   holidays,
   policy,
   onRefreshOrg,
+  initialOrgTab,
+  initialOrgTabKey,
 }) => {
   const isSuperAdmin = currentUser.role === 'super_admin';
-  const [orgTab, setOrgTab] = useState<'employees' | 'branches' | 'departments' | 'schedules' | 'holidays'>('employees');
+  const [orgTab, setOrgTab] = useState<'employees' | 'branches' | 'departments' | 'schedules' | 'holidays'>(
+    initialOrgTab || 'employees'
+  );
+
+  useEffect(() => {
+    if (section === 'org' && initialOrgTab) {
+      setOrgTab(initialOrgTab);
+    }
+  }, [section, initialOrgTab, initialOrgTabKey]);
   const [users, setUsers] = useState<UserAccount[]>([]);
   const [employees, setEmployees] = useState<any[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
@@ -208,6 +221,7 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
   const [editBrLng, setEditBrLng] = useState<string>('');
   const [editBrRad, setEditBrRad] = useState<number>(180);
   const [detectingBranchGps, setDetectingBranchGps] = useState<'add' | 'edit' | null>(null);
+  const [addMapPickActive, setAddMapPickActive] = useState(false);
 
   // Kiosk Form
   const [kCode, setKCode] = useState('');
@@ -567,6 +581,7 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
     setEditBrLat(String(b.latitude ?? 14.5873));
     setEditBrLng(String(b.longitude ?? 121.0615));
     setEditBrRad(Number(b.geofence_radius_meters ?? b.geofenceRadiusMeters ?? 180));
+    setAddMapPickActive(false);
     setErrorMsg(null);
   };
 
@@ -614,6 +629,7 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
       setBrCode('');
       setBrName('');
       setBrAddr('');
+      setAddMapPickActive(false);
       setStatusMsg('Branch added.');
       onRefreshOrg();
     } catch (err: any) {
@@ -1684,7 +1700,61 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
           )}
 
           {orgTab === 'branches' && (
-            <div className="grid lg:grid-cols-2 gap-6">
+            <div className="space-y-6">
+              <BranchGeofenceMap
+                branches={branches}
+                selectedBranchId="all"
+                title="Headquarter, Branches & Geofence Map"
+                subtitle="Inspect branch coordinates and allowed clock-in range, or pick coordinates directly on the map"
+                heightClassName="h-[320px] sm:h-[380px]"
+                draftPreview={
+                  editingBranchId
+                    ? {
+                        id: editingBranchId,
+                        code: editBrCode || 'EDIT',
+                        name: editBrName || 'Editing Branch',
+                        address: editBrAddr,
+                        latitude: Number(editBrLat),
+                        longitude: Number(editBrLng),
+                        geofenceRadiusMeters: Number(editBrRad),
+                        mode: 'edit',
+                      }
+                    : addMapPickActive
+                      ? {
+                          id: '__draft_new_branch__',
+                          code: brCode || 'NEW',
+                          name: brName || 'New Branch',
+                          address: brAddr,
+                          latitude: Number(brLat),
+                          longitude: Number(brLng),
+                          geofenceRadiusMeters: Number(brRad),
+                          mode: 'add',
+                        }
+                      : null
+                }
+                pickModeLabel={
+                  editingBranchId
+                    ? 'Editing branch: click anywhere on the map to move its GPS pin, or adjust Latitude / Longitude / Radius below to preview the geofence live.'
+                    : addMapPickActive
+                      ? 'Adding new branch: click anywhere on the map to set the coordinates and preview the geofence range.'
+                      : null
+                }
+                onPickCoordinates={
+                  editingBranchId
+                    ? (lat, lng) => {
+                        setEditBrLat(lat.toFixed(6));
+                        setEditBrLng(lng.toFixed(6));
+                      }
+                    : addMapPickActive
+                      ? (lat, lng) => {
+                          setBrLat(lat.toFixed(6));
+                          setBrLng(lng.toFixed(6));
+                        }
+                      : undefined
+                }
+              />
+
+              <div className="grid lg:grid-cols-2 gap-6">
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
                 <div>
                   <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -1771,15 +1841,32 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
                 <form onSubmit={handleCreateBranch} className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                   <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold text-slate-700">Add New Branch</span>
-                    <button
-                      type="button"
-                      disabled={detectingBranchGps === 'add'}
-                      onClick={() => captureCurrentGpsFor('add')}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium cursor-pointer"
-                    >
-                      <MapPin className="w-3.5 h-3.5 text-emerald-700" />
-                      {detectingBranchGps === 'add' ? 'Detecting GPS…' : 'Use My Current GPS'}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingBranchId(null);
+                          setAddMapPickActive((v) => !v);
+                        }}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                          addMapPickActive
+                            ? 'border-amber-400 bg-amber-50 text-amber-900'
+                            : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
+                        }`}
+                      >
+                        <MapPin className="w-3.5 h-3.5 text-amber-600" />
+                        {addMapPickActive ? 'Picking on map…' : 'Pick on Map'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={detectingBranchGps === 'add'}
+                        onClick={() => captureCurrentGpsFor('add')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium cursor-pointer"
+                      >
+                        <MapPin className="w-3.5 h-3.5 text-emerald-700" />
+                        {detectingBranchGps === 'add' ? 'Detecting GPS…' : 'Use My Current GPS'}
+                      </button>
+                    </div>
                   </div>
                   <input required placeholder="Code (e.g. BGC-01)" value={brCode} onChange={(e) => setBrCode(e.target.value)} className="w-full min-w-0 px-3 py-2 rounded-lg border border-slate-300" />
                   <input required placeholder="Branch Name" value={brName} onChange={(e) => setBrName(e.target.value)} className="w-full min-w-0 px-3 py-2 rounded-lg border border-slate-300" />
@@ -1817,6 +1904,7 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
                     Register Kiosk
                   </button>
                 </form>
+              </div>
               </div>
             </div>
           )}

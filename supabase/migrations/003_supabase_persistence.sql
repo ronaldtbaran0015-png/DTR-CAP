@@ -20,3 +20,8 @@ CREATE INDEX IF NOT EXISTS idx_capt_dtr_sync_updated_at
 -- Enable Row Level Security with NO public/anon policies so only
 -- your backend server (using SUPABASE_SERVICE_ROLE_KEY) can read/write data.
 ALTER TABLE public.capt_dtr_sync ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON TABLE public.capt_dtr_sync FROM anon, authenticated;
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT ALL ON TABLE public.capt_dtr_sync TO service_role;
+

@@ -1,14 +1,16 @@
 import { useEffect, useState } from 'react';
-import { LogOut, Monitor, Smartphone, Building2, Loader2, Menu, X } from 'lucide-react';
+import { LogOut, Monitor, Smartphone, Building2, Loader2, Menu, X, BookOpen, Share2 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate.tsx';
 import { KioskView } from './components/KioskView.tsx';
 import { EmployeeMobileView } from './components/EmployeeMobileView.tsx';
 import { HrDashboardView } from './components/HrDashboardView.tsx';
+import { ManualsView } from './components/ManualsView.tsx';
+import { ShareAppModal } from './components/ShareAppModal.tsx';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallControls.tsx';
 import { apiFetch, getMemorySessionToken, getSavedWorkspaceMode, setMemorySessionToken, setSavedWorkspaceMode } from './lib/api.ts';
 import type { AuthUser } from './types/dtr.ts';
 
-type WorkspaceMode = 'hr' | 'mobile' | 'kiosk';
+type WorkspaceMode = 'hr' | 'mobile' | 'kiosk' | 'manuals';
 
 const ROLE_LABELS: Record<AuthUser['role'], string> = {
   super_admin: 'System Admin',
@@ -27,6 +29,14 @@ export default function App() {
   const [kioskStandalone, setKioskStandalone] = useState(false);
   const [kioskCompanyCode, setKioskCompanyCode] = useState<string | undefined>(undefined);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setMapsQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
 
   useEffect(() => {
     const token = getMemorySessionToken();
@@ -49,10 +59,12 @@ export default function App() {
           setMode(isConsole ? 'hr' : 'mobile');
         }
       })
-      .catch(() => {
+      .catch((err: any) => {
         if (!active) return;
-        setMemorySessionToken(null);
-        setSavedWorkspaceMode(null);
+        if (err?.status === 401 || err?.status === 403) {
+          setMemorySessionToken(null);
+          setSavedWorkspaceMode(null);
+        }
       })
       .finally(() => {
         if (active) setRestoringSession(false);
@@ -144,6 +156,22 @@ export default function App() {
 
   return (
     <div className="min-h-screen w-full min-w-0 bg-slate-50 text-slate-900">
+      {mapsQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
       {/* Responsive Top Navigation Bar */}
       <header className="no-print sticky top-0 z-30 w-full bg-[#0B1220] text-white border-b border-slate-800">
         <div className="px-4 sm:px-6 h-16 flex items-center justify-between gap-3 min-w-0">
@@ -196,14 +224,35 @@ export default function App() {
                 QR Kiosk
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => updateMode('manuals')}
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
+                mode === 'manuals'
+                  ? 'border-emerald-400 text-white'
+                  : 'border-transparent text-slate-400 hover:text-white'
+              }`}
+            >
+              <BookOpen className="w-4 h-4 shrink-0" />
+              Manuals
+            </button>
           </nav>
 
           {/* Desktop Actions */}
           <div className="hidden lg:flex items-center gap-2.5 xl:gap-3 min-w-0 shrink-0">
-            <span className="hidden xl:inline text-xs text-slate-300 truncate max-w-[240px]">
+            <span className="hidden xl:inline text-xs text-slate-300 truncate max-w-[200px]">
               {user.fullName} · {ROLE_LABELS[user.role]} ·{' '}
               <span className="font-mono text-emerald-300">{user.companyCode}</span>
             </span>
+            <button
+              type="button"
+              onClick={() => setShareOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Share app QR code"
+            >
+              <Share2 className="w-3.5 h-3.5 shrink-0" />
+              Share
+            </button>
             <PWAInstallButton variant="dark" />
             <button
               type="button"
@@ -278,6 +327,29 @@ export default function App() {
                   Launch Lobby Kiosk
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => updateMode('manuals')}
+                className={`w-full min-h-[42px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors text-left cursor-pointer ${
+                  mode === 'manuals'
+                    ? 'bg-[#064E3B] text-white'
+                    : 'text-slate-200 hover:bg-slate-800'
+                }`}
+              >
+                <BookOpen className="w-4 h-4 shrink-0" />
+                Manuals
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setShareOpen(true);
+                }}
+                className="w-full min-h-[42px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800 transition-colors text-left cursor-pointer"
+              >
+                <Share2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                Share App QR
+              </button>
             </nav>
 
             <div className="pt-3 border-t border-slate-800 flex flex-col sm:flex-row gap-2">
@@ -295,11 +367,23 @@ export default function App() {
         )}
       </header>
 
-      {mode === 'hr' && isConsoleRole ? (
+      {mode === 'manuals' ? (
+        <main className="w-full min-w-0 px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+          <ManualsView
+            variant="light"
+            onBack={() => updateMode(isConsoleRole ? 'hr' : 'mobile')}
+          />
+        </main>
+      ) : mode === 'hr' && isConsoleRole ? (
         <HrDashboardView user={user} />
       ) : (
         <EmployeeMobileView user={user} />
       )}
+      <ShareAppModal
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        companyCode={user.companyCode}
+      />
       <OfflineIndicator />
     </div>
   );

@@ -41,15 +41,48 @@ const SYNC_TABLES: TableConfig[] = [
 
 const SYNC_TABLE_MAP = new Map(SYNC_TABLES.map((t) => [t.name, t]));
 
-const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+let cachedClientKey = '';
+let cachedClient: SupabaseClient | null = null;
 
-const client: SupabaseClient | null =
-  supabaseUrl && /^https?:\/\//i.test(supabaseUrl) && serviceRoleKey.length > 20
-    ? createClient(supabaseUrl, serviceRoleKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      })
-    : null;
+function readSupabaseConfig() {
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY || '').trim();
+  const anonKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
+
+  const missingVars: string[] = [];
+  if (!url || !/^https?:\/\//i.test(url)) missingVars.push('SUPABASE_URL');
+  if (!serviceRoleKey || serviceRoleKey.length < 20) missingVars.push('SUPABASE_SERVICE_ROLE_KEY');
+
+  let isAnonKeyMistake = false;
+  if (serviceRoleKey) {
+    if (anonKey && serviceRoleKey === anonKey) {
+      isAnonKeyMistake = true;
+    } else if (serviceRoleKey.split('.').length === 3) {
+      try {
+        const payload = JSON.parse(Buffer.from(serviceRoleKey.split('.')[1], 'base64url').toString('utf8'));
+        if (payload?.role === 'anon') {
+          isAnonKeyMistake = true;
+        }
+      } catch {
+        // ignore non-JWT keys (e.g. sb_secret_...)
+      }
+    }
+  }
+
+  return { url, serviceRoleKey, missingVars, isAnonKeyMistake };
+}
+
+function getClient(): SupabaseClient | null {
+  const { url, serviceRoleKey, missingVars } = readSupabaseConfig();
+  if (missingVars.length > 0) return null;
+  const key = `${url}::${serviceRoleKey.slice(-10)}::${serviceRoleKey.length}`;
+  if (cachedClient && cachedClientKey === key) return cachedClient;
+  cachedClientKey = key;
+  cachedClient = createClient(url, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  return cachedClient;
+}
 
 let lastSyncedHashes: Map<string, Map<string, string>> = new Map();
 let tableColumnsCache: Map<string, string[]> = new Map();
@@ -59,8 +92,14 @@ let lastPullAtMs = 0;
 let schemaMissingWarned = false;
 let hydratedOnce = false;
 
+export interface SyncPushResult {
+  ok: boolean;
+  skipped?: boolean;
+  error?: string;
+}
+
 export function isSupabaseSyncEnabled(): boolean {
-  return client !== null;
+  return getClient() !== null;
 }
 
 function getTableColumns(tableName: string): string[] {
@@ -101,6 +140,47 @@ function isMissingTableError(error: any): boolean {
   );
 }
 
+function describeSyncError(error: any, httpStatus?: number): string {
+  const { isAnonKeyMistake } = readSupabaseConfig();
+  const code = String(error?.code || '');
+  const rawMsg =
+    (typeof error?.message === 'string' && error.message) ||
+    (typeof error?.error_description === 'string' && error.error_description) ||
+    (typeof error?.details === 'string' && error.details) ||
+    (typeof error?.hint === 'string' && error.hint) ||
+    '';
+  const status = Number(httpStatus || error?.status || 0);
+
+  if (code === '42501') {
+    if (/permission denied for (table|relation|schema)/i.test(rawMsg)) {
+      return `Supabase permission denied (42501): ${rawMsg}. Run: GRANT USAGE ON SCHEMA public TO service_role; GRANT ALL ON TABLE public.capt_dtr_sync TO service_role; in Supabase SQL Editor.`;
+    }
+    return `Supabase rejected access (42501)${rawMsg ? `: ${rawMsg}` : ''}. Make sure SUPABASE_SERVICE_ROLE_KEY is your secret/service_role key and run GRANT ALL ON TABLE public.capt_dtr_sync TO service_role; in Supabase SQL Editor.`;
+  }
+  if (isAnonKeyMistake) {
+    return 'Supabase rejected access because SUPABASE_SERVICE_ROLE_KEY appears to be an anon/publishable key. Paste your service_role / secret key from Project Settings -> API.';
+  }
+  if (isMissingTableError({ code, message: rawMsg }) || status === 404) {
+    return `Supabase table "public.capt_dtr_sync" does not exist yet (or SUPABASE_URL is wrong)${rawMsg ? `: ${rawMsg}` : ''}. Run supabase/migrations/003_supabase_persistence.sql in your Supabase SQL Editor.`;
+  }
+  if (status === 401 || /invalid api key|jwt|unauthorized/i.test(rawMsg)) {
+    return `Supabase rejected the API key (HTTP 401)${rawMsg ? `: ${rawMsg}` : ''}. Double-check that SUPABASE_URL is your Project URL and SUPABASE_SERVICE_ROLE_KEY is your service_role secret key, then click Apply changes.`;
+  }
+  if (status === 403) {
+    return `Supabase denied permission (HTTP 403)${rawMsg ? `: ${rawMsg}` : ''}. Make sure SUPABASE_SERVICE_ROLE_KEY is your service_role / secret key and service_role has table privileges.`;
+  }
+  if (rawMsg) {
+    return `Supabase sync failed${code ? ` (${code})` : ''}${status ? ` [HTTP ${status}]` : ''}: ${rawMsg}`;
+  }
+  let fallback = '';
+  try {
+    fallback = JSON.stringify(error);
+  } catch {
+    fallback = String(error);
+  }
+  return `Supabase sync failed${status ? ` [HTTP ${status}]` : ''}: ${fallback || 'Unknown error'}`;
+}
+
 function logSyncError(action: string, error: any) {
   if (isMissingTableError(error)) {
     if (!schemaMissingWarned) {
@@ -111,10 +191,11 @@ function logSyncError(action: string, error: any) {
     }
     return;
   }
-  console.warn(`[Supabase Sync] ${action} failed:`, error?.message || error);
+  console.warn(`[Supabase Sync] ${action} failed:`, describeSyncError(error));
 }
 
 async function fetchAllRemoteRows(): Promise<Array<{ table_name: string; row_id: string; company_id: string | null; data: Record<string, any> }> | null> {
+  const client = getClient();
   if (!client) return null;
   const allRows: Array<{ table_name: string; row_id: string; company_id: string | null; data: Record<string, any> }> = [];
   let from = 0;
@@ -178,7 +259,6 @@ function applyRemoteRowsToSqlite(
         db.prepare(`INSERT OR REPLACE INTO ${cfg.name} (${keys.join(', ')}) VALUES (${placeholders})`).run(...values);
       }
 
-      // Compute hashes from what actually landed in SQLite
       const localSnap = snapshotLocalTable(cfg);
       for (const [id, entry] of localSnap.entries()) {
         tableHashMap.set(id, entry.hash);
@@ -201,9 +281,114 @@ function applyRemoteRowsToSqlite(
   }
 }
 
+export async function checkSupabaseConnection(): Promise<{
+  configured: boolean;
+  missingVars: string[];
+  wrongKeyRole: boolean;
+  tableReady: boolean;
+  remoteRows: number;
+  companiesInCloud: number;
+  companiesInLocal: number;
+  errorCode?: string;
+  httpStatus?: number;
+  keyFormat?: string;
+  message: string;
+}> {
+  const { url, serviceRoleKey, missingVars, isAnonKeyMistake } = readSupabaseConfig();
+  const companiesInLocal = (db.prepare('SELECT COUNT(*) as c FROM companies').get() as { c: number }).c;
+  const keyFormat = !serviceRoleKey
+    ? 'none'
+    : serviceRoleKey.startsWith('sb_secret_')
+      ? 'sb_secret'
+      : serviceRoleKey.startsWith('sb_publishable_')
+        ? 'sb_publishable_WRONG'
+        : serviceRoleKey.split('.').length === 3
+          ? 'jwt'
+          : 'unknown';
+
+  if (missingVars.length > 0) {
+    return {
+      configured: false,
+      missingVars,
+      wrongKeyRole: false,
+      tableReady: false,
+      remoteRows: 0,
+      companiesInCloud: 0,
+      companiesInLocal,
+      keyFormat,
+      message: `Missing required Secrets: ${missingVars.join(', ')}. Add them in AI Studio Secrets and click Apply changes (and re-publish if using the Shared URL).`,
+    };
+  }
+
+  if (isAnonKeyMistake || keyFormat === 'sb_publishable_WRONG') {
+    return {
+      configured: true,
+      missingVars: [],
+      wrongKeyRole: true,
+      tableReady: false,
+      remoteRows: 0,
+      companiesInCloud: 0,
+      companiesInLocal,
+      keyFormat,
+      message: 'SUPABASE_SERVICE_ROLE_KEY is set to the anon/publishable key. Replace it with your service_role / secret key from Supabase Project Settings -> API.',
+    };
+  }
+
+  // Probe the exact PostgREST endpoint cleanly so we get real HTTP status + body
+  const client = getClient()!;
+  const res = await client
+    .from(SYNC_TABLE)
+    .select('row_id', { count: 'exact' })
+    .limit(1);
+
+  if (res.error) {
+    return {
+      configured: true,
+      missingVars: [],
+      wrongKeyRole: String(res.error?.code || '') === '42501' || res.status === 403,
+      tableReady: false,
+      remoteRows: 0,
+      companiesInCloud: 0,
+      companiesInLocal,
+      errorCode: String(res.error?.code || ''),
+      httpStatus: res.status,
+      keyFormat,
+      message: describeSyncError(res.error, res.status),
+    };
+  }
+
+  const compRes = await client
+    .from(SYNC_TABLE)
+    .select('row_id', { count: 'exact' })
+    .eq('table_name', 'companies')
+    .limit(1);
+
+  const urlHostMatchesSupabase = /\.supabase\.co$/i.test(new URL(url).hostname);
+
+  return {
+    configured: true,
+    missingVars: [],
+    wrongKeyRole: false,
+    tableReady: true,
+    remoteRows: res.count || 0,
+    companiesInCloud: compRes.count || 0,
+    companiesInLocal,
+    httpStatus: res.status,
+    keyFormat,
+    message: urlHostMatchesSupabase
+      ? 'Supabase cloud persistence is connected and ready.'
+      : 'Supabase responded OK (non-.supabase.co custom domain).',
+  };
+}
+
 export async function hydrateFromSupabase(): Promise<boolean> {
-  if (!client) {
-    console.log('[Supabase Sync] Not active (set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to enable cloud persistence).');
+  const { missingVars, isAnonKeyMistake } = readSupabaseConfig();
+  if (missingVars.length > 0) {
+    console.log(`[Supabase Sync] Not active (missing: ${missingVars.join(', ')}).`);
+    return false;
+  }
+  if (isAnonKeyMistake) {
+    console.warn('[Supabase Sync] SUPABASE_SERVICE_ROLE_KEY appears to be an anon key. Use the service_role secret key.');
     return false;
   }
 
@@ -215,7 +400,6 @@ export async function hydrateFromSupabase(): Promise<boolean> {
   lastPullAtMs = Date.now();
 
   if (remoteRows.length === 0) {
-    // Check if local SQLite already has company data; if so, seed Supabase upward
     const localCompanies = (db.prepare('SELECT COUNT(*) as c FROM companies').get() as { c: number }).c;
     if (localCompanies > 0) {
       console.log('[Supabase Sync] Remote store is empty; uploading existing local database to Supabase...');
@@ -238,6 +422,7 @@ export async function hydrateFromSupabase(): Promise<boolean> {
 }
 
 export async function pullUpdatesFromSupabase(force = false): Promise<void> {
+  const client = getClient();
   if (!client || syncInFlight || needsResync) return;
   const now = Date.now();
   if (!force && hydratedOnce && now - lastPullAtMs < PULL_THROTTLE_MS) return;
@@ -253,7 +438,6 @@ export async function pullUpdatesFromSupabase(force = false): Promise<void> {
       return;
     }
 
-    // Only replace if remote has rows and differs from local snapshot
     if (remoteRows.length > 0) {
       let hasDiff = false;
       const seenKeys = new Set<string>();
@@ -284,15 +468,26 @@ export async function pullUpdatesFromSupabase(force = false): Promise<void> {
   }
 }
 
-export async function pushChangesToSupabase(): Promise<void> {
-  if (!client) return;
+export async function pushChangesToSupabase(): Promise<SyncPushResult> {
+  const { missingVars, isAnonKeyMistake } = readSupabaseConfig();
+  if (missingVars.length > 0) {
+    return { ok: false, skipped: true };
+  }
+  if (isAnonKeyMistake) {
+    return {
+      ok: false,
+      error: 'SUPABASE_SERVICE_ROLE_KEY is set to the anon public key. Replace it with your service_role secret key from Supabase Project Settings -> API.',
+    };
+  }
+  const client = getClient()!;
   if (syncInFlight) {
     needsResync = true;
-    return;
+    return { ok: true };
   }
 
   syncInFlight = true;
   try {
+    let lastError: string | undefined;
     do {
       needsResync = false;
       const upserts: Array<{
@@ -344,6 +539,7 @@ export async function pushChangesToSupabase(): Promise<void> {
         const { error } = await client.from(SYNC_TABLE).upsert(batch, { onConflict: 'table_name,row_id' });
         if (error) {
           logSyncError('upsert', error);
+          lastError = describeSyncError(error);
           failed = true;
           break;
         }
@@ -365,6 +561,7 @@ export async function pushChangesToSupabase(): Promise<void> {
               .in('row_id', batchIds);
             if (error) {
               logSyncError('delete', error);
+              lastError = describeSyncError(error);
               failed = true;
               break;
             }
@@ -377,17 +574,25 @@ export async function pushChangesToSupabase(): Promise<void> {
         lastSyncedHashes = stagedHashes;
         hydratedOnce = true;
         schemaMissingWarned = false;
+      } else {
+        break;
       }
     } while (needsResync);
+
+    if (lastError) {
+      return { ok: false, error: lastError };
+    }
+    return { ok: true };
   } catch (err) {
     logSyncError('push', err);
+    return { ok: false, error: describeSyncError(err) };
   } finally {
     syncInFlight = false;
   }
 }
 
 export function scheduleSupabaseSync(): void {
-  if (!client) return;
+  if (!getClient()) return;
   queueMicrotask(() => {
     void pushChangesToSupabase();
   });

@@ -14,9 +14,11 @@ import {
   X,
   Info,
   ArrowLeft,
+  Share2,
 } from 'lucide-react';
 import { apiFetch, setMemorySessionToken } from '../lib/api.ts';
 import { PWAInstallButton } from './PWAInstallControls.tsx';
+import { ShareAppModal } from './ShareAppModal.tsx';
 import type { AuthUser } from '../types/dtr.ts';
 
 interface AuthGateProps {
@@ -41,8 +43,11 @@ function suggestCompanyCode(name: string): string {
 
 export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKiosk }) => {
   const [workspaceOption, setWorkspaceOption] = useState<'connect' | 'create'>('connect');
+  const [allowSelfRegistration, setAllowSelfRegistration] = useState<boolean>(false);
+  const [checkingRegStatus, setCheckingRegStatus] = useState<boolean>(true);
   const [activeView, setActiveView] = useState<'auth' | 'about'>('auth');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
 
   // Connect to Existing Company state
   const [companyCode, setCompanyCode] = useState(() => {
@@ -77,6 +82,34 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/companies/registration-status', { cache: 'no-store' })
+      .then(async (r) => {
+        const ct = r.headers.get('content-type') || '';
+        return r.ok && ct.includes('application/json') ? r.json() : null;
+      })
+      .then((res) => {
+        if (!active || !res) return;
+        const allowed = Boolean(res.allowSelfRegistration);
+        setAllowSelfRegistration(allowed);
+        if (allowed) {
+          setWorkspaceOption('create');
+        } else {
+          setWorkspaceOption('connect');
+        }
+      })
+      .catch(() => {
+        if (active) setAllowSelfRegistration(false);
+      })
+      .finally(() => {
+        if (active) setCheckingRegStatus(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const trimmed = companyCode.trim().toUpperCase();
@@ -239,27 +272,26 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
             CAPT.DTR
           </button>
 
-          <div className="hidden md:flex items-center gap-2.5 shrink-0">
+          <div className="hidden md:flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setActiveView((v) => (v === 'about' ? 'auth' : 'about'))}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeView === 'about'
                   ? 'bg-slate-800 text-emerald-300 border border-slate-700'
                   : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
               }`}
             >
-              {activeView === 'about' ? (
-                <>
-                  <LogIn className="w-4 h-4 shrink-0" />
-                  Sign In
-                </>
-              ) : (
-                <>
-                  <Info className="w-4 h-4 shrink-0" />
-                  About
-                </>
-              )}
+              <Info className="w-4 h-4 shrink-0" />
+              About
+            </button>
+            <button
+              type="button"
+              onClick={() => setShareOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800/70 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Share2 className="w-4 h-4 shrink-0" />
+              Share
             </button>
             <PWAInstallButton variant="dark" />
             <button
@@ -290,7 +322,22 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
             <button
               type="button"
               onClick={() => {
-                setActiveView((v) => (v === 'about' ? 'auth' : 'about'));
+                setActiveView('auth');
+                setMobileNavOpen(false);
+              }}
+              className={`w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                activeView === 'auth'
+                  ? 'bg-slate-800 text-emerald-300 border border-slate-700'
+                  : 'bg-slate-900 hover:bg-slate-800 text-slate-100 border border-slate-700/80'
+              }`}
+            >
+              <LogIn className="w-4 h-4 shrink-0" />
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveView('about');
                 setMobileNavOpen(false);
               }}
               className={`w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
@@ -299,17 +346,19 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
                   : 'bg-slate-900 hover:bg-slate-800 text-slate-100 border border-slate-700/80'
               }`}
             >
-              {activeView === 'about' ? (
-                <>
-                  <LogIn className="w-4 h-4 shrink-0" />
-                  Sign In / Register
-                </>
-              ) : (
-                <>
-                  <Info className="w-4 h-4 shrink-0" />
-                  About
-                </>
-              )}
+              <Info className="w-4 h-4 shrink-0" />
+              About
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileNavOpen(false);
+                setShareOpen(true);
+              }}
+              className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-100 border border-slate-700/80 text-sm font-medium transition-colors cursor-pointer"
+            >
+              <Share2 className="w-4 h-4 shrink-0 text-emerald-400" />
+              Share (QR Code)
             </button>
             <PWAInstallButton variant="dark" fullWidth />
             <button
@@ -348,7 +397,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
                 One shared attendance workspace across every device.
               </h1>
               <p className="text-base text-slate-300 max-w-2xl leading-relaxed">
-                Connect to your company workspace from any laptop, phone, or lobby tablet using your Company Code, or register a brand-new company organization in seconds.
+                Connect to your company workspace from any laptop, phone, or lobby tablet using your Company Code. Once initialized, public company creation is automatically locked for security—new accounts are provisioned strictly by your System Admin or HR.
               </p>
             </div>
 
@@ -413,7 +462,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
                 className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-sm font-medium transition-colors cursor-pointer"
               >
                 <LogIn className="w-4 h-4 shrink-0" />
-                Go to Sign In / Register
+                Go to Sign In
               </button>
               <button
                 type="button"
@@ -426,45 +475,46 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
             </div>
           </div>
         ) : (
-          /* Default View: 2-Option Workspace Gate first on all devices */
-          <div className={`w-full min-w-0 mx-auto ${workspaceOption === 'create' ? 'max-w-xl' : 'max-w-lg'} space-y-4`}>
+          /* Default View: Login only once registered; initial setup only when no company exists */
+          <div className={`w-full min-w-0 mx-auto ${allowSelfRegistration && workspaceOption === 'create' ? 'max-w-xl' : 'max-w-lg'} space-y-4`}>
             <div className="w-full min-w-0 bg-white text-slate-900 rounded-2xl border border-slate-200 p-4 sm:p-7 shadow-xl">
-              {/* 2 Explicit Workspace Options */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 sm:gap-2 p-1.5 rounded-xl bg-slate-100 mb-6">
-            <button
-              type="button"
-              onClick={() => {
-                setWorkspaceOption('connect');
-                setAuthSubMode('login');
-                setError(null);
-                setRecoveryMessage(null);
-              }}
-              className={`min-h-[42px] flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
-                workspaceOption === 'connect'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <LogIn className="w-4 h-4 text-emerald-700 shrink-0" />
-              Connect to Existing
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setWorkspaceOption('create');
-                setError(null);
-                setRecoveryMessage(null);
-              }}
-              className={`min-h-[42px] flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
-                workspaceOption === 'create'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <PlusCircle className="w-4 h-4 text-emerald-700 shrink-0" />
-              Create New Company
-            </button>
-          </div>
+              {allowSelfRegistration && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 sm:gap-2 p-1.5 rounded-xl bg-slate-100 mb-6">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceOption('connect');
+                      setAuthSubMode('login');
+                      setError(null);
+                      setRecoveryMessage(null);
+                    }}
+                    className={`min-h-[42px] flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                      workspaceOption === 'connect'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <LogIn className="w-4 h-4 text-emerald-700 shrink-0" />
+                    Connect to Existing
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceOption('create');
+                      setError(null);
+                      setRecoveryMessage(null);
+                    }}
+                    className={`min-h-[42px] flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                      workspaceOption === 'create'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <PlusCircle className="w-4 h-4 text-emerald-700 shrink-0" />
+                    Initial Setup
+                  </button>
+                </div>
+              )}
 
           {error && (
             <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700 break-words">
@@ -478,7 +528,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
             </div>
           )}
 
-          {workspaceOption === 'connect' ? (
+          {(!allowSelfRegistration || workspaceOption === 'connect') ? (
             <div className="min-w-0">
               <div className="flex items-start justify-between gap-3 mb-5">
                 <div className="min-w-0">
@@ -595,7 +645,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
                       disabled={loading}
                       className="w-full py-2 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium cursor-pointer"
                     >
-                      Request Recovery Token
+                      Send Recovery Code
                     </button>
                   </form>
 
@@ -604,10 +654,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
                       <label className="block text-sm font-medium text-slate-700 mb-1">6-Digit Code</label>
                       <input
                         type="text"
+                        inputMode="numeric"
+                        pattern="[0-9]{6}"
+                        maxLength={6}
                         required
                         value={recoveryCode}
-                        onChange={(e) => setRecoveryCode(e.target.value)}
-                        className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm font-mono"
+                        onChange={(e) => setRecoveryCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm font-mono tracking-widest"
                         placeholder="123456"
                       />
                     </div>
@@ -800,19 +853,39 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
           )}
             </div>
 
-            <div className="text-center">
+            {!checkingRegStatus && !allowSelfRegistration && (
+              <p className="text-center text-[11px] text-slate-400">
+                Company registration is locked for security. Contact your System Admin to request an account.
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs">
               <button
                 type="button"
                 onClick={() => setActiveView('about')}
-                className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-emerald-300 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 text-slate-400 hover:text-emerald-300 transition-colors cursor-pointer"
               >
                 <Info className="w-3.5 h-3.5 shrink-0" />
-                About CAPT.DTR &amp; features
+                About CAPT.DTR
+              </button>
+              <button
+                type="button"
+                onClick={() => setShareOpen(true)}
+                className="inline-flex items-center gap-1.5 text-slate-400 hover:text-emerald-300 transition-colors cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5 shrink-0" />
+                Share App QR
               </button>
             </div>
           </div>
         )}
       </main>
+
+      <ShareAppModal
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        companyCode={companyCode.trim() ? companyCode.trim().toUpperCase() : undefined}
+      />
     </div>
   );
 };
