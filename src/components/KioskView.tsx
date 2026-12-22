@@ -55,6 +55,9 @@ interface OfflinePinItem {
   frameNeutralUrl: string;
   framePoseUrl: string;
   livenessMotionScore: number;
+  faceDescriptor?: number[] | null;
+  faceDetected?: boolean;
+  faceConfidence?: number;
   offlineCapturedAt: string;
 }
 
@@ -293,6 +296,9 @@ export const KioskView: React.FC<KioskViewProps> = ({ companyCode, onBack }) => 
     frameNeutralUrl: string;
     framePoseUrl: string;
     livenessMotionScore: number;
+    faceDescriptor?: number[] | null;
+    faceDetected?: boolean;
+    faceConfidence?: number;
   }) => {
     if (!selectedKioskId) return;
     setPinError(null);
@@ -343,10 +349,18 @@ export const KioskView: React.FC<KioskViewProps> = ({ companyCode, onBack }) => 
           : pinPunchType === 'break_end'
           ? 'PM IN'
           : 'PM OUT';
+      const faceNote =
+        data.faceMatch?.status === 'matched'
+          ? ` Face ID Verified (${data.faceMatch.score ?? 100}%).`
+          : data.faceMatch?.status === 'mismatch'
+          ? ` Face ID mismatch (${data.faceMatch.score ?? 0}%) — flagged for HR review.`
+          : data.faceMatch?.status === 'no_face'
+          ? ' No face detected — flagged for HR review.'
+          : '';
       setPinSuccessMsg(
         `${data.record.employee_name} recorded ${punchVerb} at ${new Date(
           data.record.server_timestamp
-        ).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`
+        ).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.${faceNote}`
       );
       setPinStep('done');
       loadRecent(selectedKioskId);

@@ -44,7 +44,17 @@ const SYNC_TABLE_MAP = new Map(SYNC_TABLES.map((t) => [t.name, t]));
 let cachedClientKey = '';
 let cachedClient: SupabaseClient | null = null;
 
+export type StorageMode = 'hybrid' | 'local' | 'cloud';
+
+export function getStorageMode(): StorageMode {
+  const raw = (process.env.STORAGE_MODE || 'hybrid').trim().toLowerCase();
+  if (raw === 'local' || raw === 'sqlite') return 'local';
+  if (raw === 'cloud' || raw === 'supabase') return 'cloud';
+  return 'hybrid';
+}
+
 function readSupabaseConfig() {
+  const mode = getStorageMode();
   const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY || '').trim();
   const anonKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
@@ -69,12 +79,12 @@ function readSupabaseConfig() {
     }
   }
 
-  return { url, serviceRoleKey, missingVars, isAnonKeyMistake };
+  return { mode, url, serviceRoleKey, missingVars, isAnonKeyMistake };
 }
 
 function getClient(): SupabaseClient | null {
-  const { url, serviceRoleKey, missingVars } = readSupabaseConfig();
-  if (missingVars.length > 0) return null;
+  const { mode, url, serviceRoleKey, missingVars } = readSupabaseConfig();
+  if (mode === 'local' || missingVars.length > 0) return null;
   const key = `${url}::${serviceRoleKey.slice(-10)}::${serviceRoleKey.length}`;
   if (cachedClient && cachedClientKey === key) return cachedClient;
   cachedClientKey = key;
@@ -282,6 +292,8 @@ function applyRemoteRowsToSqlite(
 }
 
 export async function checkSupabaseConnection(): Promise<{
+  storageMode: StorageMode;
+  localActive: boolean;
   configured: boolean;
   missingVars: string[];
   wrongKeyRole: boolean;
@@ -294,7 +306,7 @@ export async function checkSupabaseConnection(): Promise<{
   keyFormat?: string;
   message: string;
 }> {
-  const { url, serviceRoleKey, missingVars, isAnonKeyMistake } = readSupabaseConfig();
+  const { mode, url, serviceRoleKey, missingVars, isAnonKeyMistake } = readSupabaseConfig();
   const companiesInLocal = (db.prepare('SELECT COUNT(*) as c FROM companies').get() as { c: number }).c;
   const keyFormat = !serviceRoleKey
     ? 'none'
@@ -306,8 +318,26 @@ export async function checkSupabaseConnection(): Promise<{
           ? 'jwt'
           : 'unknown';
 
+  if (mode === 'local') {
+    return {
+      storageMode: mode,
+      localActive: true,
+      configured: false,
+      missingVars: [],
+      wrongKeyRole: false,
+      tableReady: false,
+      remoteRows: 0,
+      companiesInCloud: 0,
+      companiesInLocal,
+      keyFormat: 'disabled_local_mode',
+      message: 'Running in Local SQLite-only mode (STORAGE_MODE=local). All data is saved locally in data/capt_dtr.db.',
+    };
+  }
+
   if (missingVars.length > 0) {
     return {
+      storageMode: mode,
+      localActive: true,
       configured: false,
       missingVars,
       wrongKeyRole: false,
@@ -316,12 +346,17 @@ export async function checkSupabaseConnection(): Promise<{
       companiesInCloud: 0,
       companiesInLocal,
       keyFormat,
-      message: `Missing required Secrets: ${missingVars.join(', ')}. Add them in AI Studio Secrets and click Apply changes (and re-publish if using the Shared URL).`,
+      message:
+        mode === 'cloud'
+          ? `Cloud mode requires Secrets: ${missingVars.join(', ')}. Using local SQLite until configured.`
+          : `Running on Local SQLite only. Add ${missingVars.join(', ')} in Secrets to also sync with Supabase Cloud.`,
     };
   }
 
   if (isAnonKeyMistake || keyFormat === 'sb_publishable_WRONG') {
     return {
+      storageMode: mode,
+      localActive: true,
       configured: true,
       missingVars: [],
       wrongKeyRole: true,
@@ -343,6 +378,8 @@ export async function checkSupabaseConnection(): Promise<{
 
   if (res.error) {
     return {
+      storageMode: mode,
+      localActive: true,
       configured: true,
       missingVars: [],
       wrongKeyRole: String(res.error?.code || '') === '42501' || res.status === 403,
@@ -366,6 +403,8 @@ export async function checkSupabaseConnection(): Promise<{
   const urlHostMatchesSupabase = /\.supabase\.co$/i.test(new URL(url).hostname);
 
   return {
+    storageMode: mode,
+    localActive: true,
     configured: true,
     missingVars: [],
     wrongKeyRole: false,
@@ -376,15 +415,19 @@ export async function checkSupabaseConnection(): Promise<{
     httpStatus: res.status,
     keyFormat,
     message: urlHostMatchesSupabase
-      ? 'Supabase cloud persistence is connected and ready.'
+      ? 'Hybrid mode active: Local SQLite and Supabase Cloud are connected and syncing.'
       : 'Supabase responded OK (non-.supabase.co custom domain).',
   };
 }
 
 export async function hydrateFromSupabase(): Promise<boolean> {
-  const { missingVars, isAnonKeyMistake } = readSupabaseConfig();
+  const { mode, missingVars, isAnonKeyMistake } = readSupabaseConfig();
+  if (mode === 'local') {
+    console.log('[Storage] Running in Local SQLite-only mode (STORAGE_MODE=local).');
+    return false;
+  }
   if (missingVars.length > 0) {
-    console.log(`[Supabase Sync] Not active (missing: ${missingVars.join(', ')}).`);
+    console.log(`[Supabase Sync] Not active (missing: ${missingVars.join(', ')}). Running on Local SQLite.`);
     return false;
   }
   if (isAnonKeyMistake) {
@@ -469,8 +512,8 @@ export async function pullUpdatesFromSupabase(force = false): Promise<void> {
 }
 
 export async function pushChangesToSupabase(): Promise<SyncPushResult> {
-  const { missingVars, isAnonKeyMistake } = readSupabaseConfig();
-  if (missingVars.length > 0) {
+  const { mode, missingVars, isAnonKeyMistake } = readSupabaseConfig();
+  if (mode === 'local' || missingVars.length > 0) {
     return { ok: false, skipped: true };
   }
   if (isAnonKeyMistake) {

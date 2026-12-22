@@ -70,6 +70,21 @@ export const HrDashboardView: React.FC<HrDashboardViewProps> = ({ user }) => {
     }
   }, [branchFilter, isManager, user.branchId]);
 
+  const handleToggleLate = useCallback(
+    async (recordId: string, markLate: boolean) => {
+      try {
+        await apiFetch(`/api/hr/attendance/${recordId}/status`, {
+          method: 'POST',
+          body: JSON.stringify({ isLate: markLate }),
+        });
+        await loadDashboard();
+      } catch {
+        // ignore
+      }
+    },
+    [loadDashboard]
+  );
+
   const loadOrgMetadata = useCallback(async () => {
     try {
       const data = await apiFetch('/api/org/metadata');
@@ -417,13 +432,34 @@ export const HrDashboardView: React.FC<HrDashboardViewProps> = ({ user }) => {
                               )}
                             </td>
                             <td className="py-3 px-4 text-right font-mono">
-                              {row.verification_status === 'flagged' ? (
-                                <span className="text-red-600 font-semibold">Flagged</span>
-                              ) : row.late_minutes > 0 ? (
-                                <span className="text-red-600 font-semibold">+{row.late_minutes}m late</span>
-                              ) : (
-                                <span className="text-emerald-700 font-medium">On time</span>
-                              )}
+                              <div className="inline-flex flex-col items-end gap-1">
+                                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                  {row.verification_status === 'flagged' && (
+                                    <span className="text-amber-700 font-semibold">Flagged</span>
+                                  )}
+                                  {row.verification_status === 'flagged' && row.late_minutes > 0 && (
+                                    <span className="text-slate-300">·</span>
+                                  )}
+                                  {row.late_minutes > 0 ? (
+                                    <span className="text-red-600 font-semibold">Late (+{row.late_minutes}m)</span>
+                                  ) : row.verification_status !== 'flagged' ? (
+                                    row.punch_type === 'time_in' || row.punch_type === 'break_end' ? (
+                                      <span className="text-emerald-700 font-medium">On time</span>
+                                    ) : (
+                                      <span className="text-slate-500 font-medium">Recorded</span>
+                                    )
+                                  ) : null}
+                                </div>
+                                {(row.punch_type === 'time_in' || row.punch_type === 'break_end') && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleLate(row.id, !(row.late_minutes > 0))}
+                                    className="font-sans text-[10px] font-semibold text-slate-500 hover:text-red-600 underline underline-offset-2 cursor-pointer"
+                                  >
+                                    {row.late_minutes > 0 ? 'Set on time' : 'Mark late'}
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         ))}

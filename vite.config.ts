@@ -77,6 +77,20 @@ export default defineConfig(() => {
                 },
               },
             },
+            {
+              urlPattern: /\/models\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'face-id-models-cache',
+                expiration: {
+                  maxEntries: 20,
+                  maxAgeSeconds: 60 * 60 * 24 * 180,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
           ],
         },
         devOptions: {

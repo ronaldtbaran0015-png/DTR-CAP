@@ -63,10 +63,14 @@ export const HrInboxPanel: React.FC<HrInboxPanelProps> = ({ onUpdated }) => {
   const activeFlag = flags[selectedFlagIdx] || null;
 
   const handleReviewFlag = useCallback(
-    async (flagId: string, decision: 'verified' | 'rejected') => {
+    async (flagId: string, decision: 'verified' | 'rejected', opts?: { markLate?: boolean }) => {
       await apiFetch(`/api/hr/flags/${flagId}/review`, {
         method: 'POST',
-        body: JSON.stringify({ decision, notes: reviewNotes }),
+        body: JSON.stringify({
+          decision,
+          notes: reviewNotes,
+          ...(typeof opts?.markLate === 'boolean' ? { markLate: opts.markLate } : {}),
+        }),
       });
       setReviewNotes('');
       await loadAll();
@@ -235,9 +239,23 @@ export const HrInboxPanel: React.FC<HrInboxPanelProps> = ({ onUpdated }) => {
                       </div>
                       <div className="text-right text-xs text-slate-500 space-y-1">
                         <div className="font-mono font-semibold text-slate-900">
-                          {activeFlag.punch_type === 'time_in' ? 'Time In' : 'Time Out'} ·{' '}
-                          {new Date(activeFlag.server_timestamp).toLocaleString()}
+                          {activeFlag.punch_type === 'time_in'
+                            ? 'AM Time In'
+                            : activeFlag.punch_type === 'break_start'
+                            ? 'AM Time Out (Lunch)'
+                            : activeFlag.punch_type === 'break_end'
+                            ? 'PM Time In'
+                            : 'PM Time Out'}{' '}
+                          · {new Date(activeFlag.server_timestamp).toLocaleString()}
                         </div>
+                        {(activeFlag.punch_type === 'time_in' || activeFlag.punch_type === 'break_end') && (
+                          <div className={`font-semibold ${Number((activeFlag as any).late_minutes || 0) > 0 ? 'text-red-600' : 'text-emerald-700'}`}>
+                            Status:{' '}
+                            {Number((activeFlag as any).late_minutes || 0) > 0
+                              ? `Late (+${(activeFlag as any).late_minutes}m)`
+                              : 'On time'}
+                          </div>
+                        )}
                         <div>Keys: J / K next · V verify · X reject</div>
                       </div>
                     </div>
@@ -247,12 +265,14 @@ export const HrInboxPanel: React.FC<HrInboxPanelProps> = ({ onUpdated }) => {
                       <div className="space-y-1.5">
                         <div className="aspect-square rounded-xl overflow-hidden border border-slate-200 bg-slate-100">
                           <img
-                            src={activeFlag.profile_photo_url || ''}
-                            alt="Profile reference"
+                            src={(activeFlag as any).face_photo_url || activeFlag.profile_photo_url || ''}
+                            alt="Registered Face ID reference"
                             className="w-full h-full object-cover"
                           />
                         </div>
-                        <div className="text-xs font-medium text-slate-600 text-center">Profile photo</div>
+                        <div className="text-xs font-medium text-slate-600 text-center">
+                          {(activeFlag as any).face_photo_url ? 'Registered Face ID' : 'Profile photo'}
+                        </div>
                       </div>
                       <div className="space-y-1.5">
                         <div className="aspect-square rounded-xl overflow-hidden border border-slate-200 bg-slate-100">
@@ -280,11 +300,27 @@ export const HrInboxPanel: React.FC<HrInboxPanelProps> = ({ onUpdated }) => {
 
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 bg-slate-50 rounded-xl px-4 py-2.5 border border-slate-200">
                       <span>
-                        Motion between frames:{' '}
+                        Face ID Match:{' '}
+                        {(activeFlag as any).face_match_status === 'matched' ? (
+                          <strong className="font-mono text-emerald-700">
+                            Matched ({(activeFlag as any).face_match_score ?? 100}%)
+                          </strong>
+                        ) : (activeFlag as any).face_match_status === 'mismatch' ? (
+                          <strong className="font-mono text-red-700">
+                            Mismatch ({(activeFlag as any).face_match_score ?? 0}%)
+                          </strong>
+                        ) : (activeFlag as any).face_match_status === 'no_face' ? (
+                          <strong className="text-amber-700">No Face Detected</strong>
+                        ) : (
+                          <strong className="text-slate-500">Not Enrolled</strong>
+                        )}
+                      </span>
+                      <span>
+                        Motion:{' '}
                         <strong className="font-mono text-slate-900">
                           {activeFlag.liveness_motion_score.toFixed(1)}
                         </strong>{' '}
-                        (still-photo scores under 1.5)
+                        (still &lt; 1.5)
                       </span>
                       {activeFlag.geofence_distance_meters !== null && (
                         <span>
@@ -319,6 +355,15 @@ export const HrInboxPanel: React.FC<HrInboxPanelProps> = ({ onUpdated }) => {
                         <Check className="w-4 h-4" />
                         Verify Punch
                       </button>
+                      {(activeFlag.punch_type === 'time_in' || activeFlag.punch_type === 'break_end') && (
+                        <button
+                          onClick={() => handleReviewFlag(activeFlag.id, 'verified', { markLate: true })}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold cursor-pointer"
+                        >
+                          <AlertTriangle className="w-4 h-4" />
+                          Mark Late &amp; Verify
+                        </button>
+                      )}
                       <button
                         onClick={() => handleReviewFlag(activeFlag.id, 'rejected')}
                         className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-sm font-semibold cursor-pointer"

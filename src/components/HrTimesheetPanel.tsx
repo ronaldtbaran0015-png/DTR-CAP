@@ -327,7 +327,7 @@ export const HrTimesheetPanel: React.FC<HrTimesheetPanelProps> = ({
                                     Schedule: {d.appliedScheduleName}
                                   </div>
                                 )}
-                                {d.amArrival || d.pmArrival || d.pmDeparture ? (
+                                {d.amArrival || d.amDeparture || d.pmArrival || d.pmDeparture ? (
                                   <div className="font-mono text-slate-700 space-y-0.5">
                                     <div className="flex flex-wrap items-center gap-1">
                                       <span className="text-slate-400">AM:</span>
@@ -336,30 +336,30 @@ export const HrTimesheetPanel: React.FC<HrTimesheetPanelProps> = ({
                                       )}
                                       <span
                                         className={
-                                          d.amInLate ? 'text-red-600 font-bold bg-red-50 px-1 rounded' : ''
+                                          d.amInLate ? 'text-red-600 font-bold bg-red-50 px-1 rounded' : 'inline-block min-w-[2.5rem]'
                                         }
                                         title={d.amInLate ? `AM late (${d.amLateMinutes}m)` : undefined}
                                       >
-                                        {d.amArrival || '—'}
+                                        {d.amArrival || ''}
                                       </span>
                                       <span className="text-slate-400">–</span>
-                                      <span>{d.amDeparture || '—'}</span>
+                                      <span className="inline-block min-w-[2.5rem]">{d.amDeparture || ''}</span>
                                     </div>
                                     <div className="flex flex-wrap items-center gap-1">
                                       <span className="text-slate-400">PM:</span>
                                       <span
                                         className={
-                                          d.pmInLate ? 'text-red-600 font-bold bg-red-50 px-1 rounded' : ''
+                                          d.pmInLate ? 'text-red-600 font-bold bg-red-50 px-1 rounded' : 'inline-block min-w-[2.5rem]'
                                         }
                                         title={d.pmInLate ? `PM late (${d.pmLateMinutes}m)` : undefined}
                                       >
-                                        {d.pmArrival || '—'}
+                                        {d.pmArrival || ''}
                                       </span>
                                       <span className="text-slate-400">–</span>
                                       {d.pmDepartureOriginal && (
                                         <span className="line-through text-slate-400">{d.pmDepartureOriginal}</span>
                                       )}
-                                      <span>{d.pmDeparture || '—'}</span>
+                                      <span className="inline-block min-w-[2.5rem]">{d.pmDeparture || ''}</span>
                                     </div>
                                   </div>
                                 ) : (

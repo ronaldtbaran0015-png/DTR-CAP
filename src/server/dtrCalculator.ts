@@ -1,18 +1,14 @@
 import { db } from '../db/database.ts';
 import { parseHHMM, resolveEffectiveScheduleForDate } from './scheduleResolver.ts';
+import { formatCompanyTime24, getCompanyDateString, getCompanyMinutesOfDay, getCompanyTimezone } from './timeUtils.ts';
 import type { DtrDayRow, TimesheetSummaryRow } from '../types/dtr.ts';
 
-function toLocalMinutes(isoString: string): number {
-  const d = new Date(isoString);
-  return d.getUTCHours() * 60 + d.getUTCMinutes();
+function toLocalMinutes(isoString: string, timeZone: string): number {
+  return getCompanyMinutesOfDay(isoString, timeZone);
 }
 
-function formatTime24(isoString: string | null): string | null {
-  if (!isoString) return null;
-  const d = new Date(isoString);
-  const h = d.getUTCHours();
-  const m = d.getUTCMinutes();
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+function formatTime24(isoString: string | null, timeZone: string): string | null {
+  return formatCompanyTime24(isoString, timeZone);
 }
 
 function applyRounding(minutes: number, roundingStep: number): number {
@@ -105,7 +101,8 @@ export function calculateTimesheets(params: {
   const holidayMap = new Map<string, any>();
   for (const h of holidays) holidayMap.set(h.holiday_date, h);
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const companyTz = getCompanyTimezone(params.companyId);
+  const todayStr = getCompanyDateString(Date.now(), companyTz);
 
   return employees.map((emp) => {
     const assignedSched = emp.assigned_schedule_id ? scheduleMap.get(emp.assigned_schedule_id) : null;
@@ -181,7 +178,7 @@ export function calculateTimesheets(params: {
       const missingEntries: string[] = [];
 
       if (inRec) {
-        const inMin = applyRounding(toLocalMinutes(inRec.server_timestamp), eff.roundingMinutes);
+        const inMin = applyRounding(toLocalMinutes(inRec.server_timestamp, companyTz), eff.roundingMinutes);
         if (eff.shiftType !== 'flexi' && !isRestDay && !holiday) {
           if (inMin > schedAmInMin + eff.graceMinutes) {
             amLateMinutes = inMin - schedAmInMin;
@@ -189,7 +186,7 @@ export function calculateTimesheets(params: {
         }
 
         if (breakEndRec && schedPmInMin !== null && eff.shiftType !== 'flexi' && !isRestDay && !holiday) {
-          let pmInMin = applyRounding(toLocalMinutes(breakEndRec.server_timestamp), eff.roundingMinutes);
+          let pmInMin = applyRounding(toLocalMinutes(breakEndRec.server_timestamp, companyTz), eff.roundingMinutes);
           if (eff.shiftType === 'night' && pmInMin < inMin) pmInMin += 1440;
           let effPmSchedIn = schedPmInMin;
           if (eff.shiftType === 'night' && effPmSchedIn < schedAmInMin) effPmSchedIn += 1440;
@@ -201,15 +198,15 @@ export function calculateTimesheets(params: {
         const expectedMins = eff.expectedDailyMinutes;
 
         if (outRec) {
-          let outMin = applyRounding(toLocalMinutes(outRec.server_timestamp), eff.roundingMinutes);
+          let outMin = applyRounding(toLocalMinutes(outRec.server_timestamp, companyTz), eff.roundingMinutes);
           if (eff.shiftType === 'night' && outMin < inMin) {
             outMin += 1440;
           }
 
           let netWorked = 0;
           if (breakStartRec && breakEndRec) {
-            let amOutMin = applyRounding(toLocalMinutes(breakStartRec.server_timestamp), eff.roundingMinutes);
-            let pmInMin = applyRounding(toLocalMinutes(breakEndRec.server_timestamp), eff.roundingMinutes);
+            let amOutMin = applyRounding(toLocalMinutes(breakStartRec.server_timestamp, companyTz), eff.roundingMinutes);
+            let pmInMin = applyRounding(toLocalMinutes(breakEndRec.server_timestamp, companyTz), eff.roundingMinutes);
             if (eff.shiftType === 'night' && amOutMin < inMin) amOutMin += 1440;
             if (eff.shiftType === 'night' && pmInMin < inMin) pmInMin += 1440;
             netWorked = Math.max(0, amOutMin - inMin) + Math.max(0, outMin - pmInMin);
@@ -224,7 +221,7 @@ export function calculateTimesheets(params: {
 
           if (!isRestDay && !holiday && eff.shiftType !== 'flexi') {
             if (breakStartRec && schedAmOutMin !== null) {
-              let amOutMin = applyRounding(toLocalMinutes(breakStartRec.server_timestamp), eff.roundingMinutes);
+              let amOutMin = applyRounding(toLocalMinutes(breakStartRec.server_timestamp, companyTz), eff.roundingMinutes);
               let effSchedAmOut = schedAmOutMin;
               if (eff.shiftType === 'night' && amOutMin < inMin) amOutMin += 1440;
               if (eff.shiftType === 'night' && effSchedAmOut < schedAmInMin) effSchedAmOut += 1440;
@@ -260,12 +257,24 @@ export function calculateTimesheets(params: {
             missingEntries.push('PM Departure');
           }
           if (breakStartRec && dateStr < todayStr) {
-            let amOutMin = applyRounding(toLocalMinutes(breakStartRec.server_timestamp), eff.roundingMinutes);
+            let amOutMin = applyRounding(toLocalMinutes(breakStartRec.server_timestamp, companyTz), eff.roundingMinutes);
             if (eff.shiftType === 'night' && amOutMin < inMin) amOutMin += 1440;
             regHours = Number((Math.max(0, amOutMin - inMin) / 60).toFixed(2));
           } else {
             regHours = 0;
           }
+        }
+      } else if (breakEndRec && schedPmInMin !== null && eff.shiftType !== 'flexi' && !isRestDay && !holiday) {
+        // Employee skipped AM Time In & AM Out, started directly at PM Time In
+        const pmInMin = applyRounding(toLocalMinutes(breakEndRec.server_timestamp, companyTz), eff.roundingMinutes);
+        if (pmInMin > schedPmInMin + eff.graceMinutes) {
+          pmLateMinutes = pmInMin - schedPmInMin;
+        }
+        if (outRec) {
+          const outMin = applyRounding(toLocalMinutes(outRec.server_timestamp, companyTz), eff.roundingMinutes);
+          const netWorked = Math.max(0, outMin - pmInMin);
+          regHours = Number((Math.min(netWorked, eff.expectedDailyMinutes) / 60).toFixed(2));
+          if (outMin < schedPmOutMin) utMins += schedPmOutMin - outMin;
         }
       } else if (!isRestDay && !holiday && !onLeave && dateStr < todayStr) {
         isAbsent = true;
@@ -304,12 +313,12 @@ export function calculateTimesheets(params: {
         appliedScheduleName: eff.scheduleName,
         holidayName: holiday?.name || null,
         holidayType: holiday?.holiday_type || null,
-        amArrival: formatTime24(inRec?.server_timestamp ?? null),
-        amArrivalOriginal: formatTime24(inRec?.original_timestamp ?? null),
-        amDeparture: formatTime24(breakStartRec?.server_timestamp ?? null),
-        pmArrival: formatTime24(breakEndRec?.server_timestamp ?? null),
-        pmDeparture: formatTime24(outRec?.server_timestamp ?? null),
-        pmDepartureOriginal: formatTime24(outRec?.original_timestamp ?? null),
+        amArrival: formatTime24(inRec?.server_timestamp ?? null, companyTz),
+        amArrivalOriginal: formatTime24(inRec?.original_timestamp ?? null, companyTz),
+        amDeparture: formatTime24(breakStartRec?.server_timestamp ?? null, companyTz),
+        pmArrival: formatTime24(breakEndRec?.server_timestamp ?? null, companyTz),
+        pmDeparture: formatTime24(outRec?.server_timestamp ?? null, companyTz),
+        pmDepartureOriginal: formatTime24(outRec?.original_timestamp ?? null, companyTz),
         amLateMinutes,
         pmLateMinutes,
         amInLate: amLateMinutes > 0,

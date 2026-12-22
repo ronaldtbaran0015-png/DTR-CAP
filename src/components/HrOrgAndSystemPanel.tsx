@@ -1,15 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Building2,
   CheckCircle2,
   Database,
   Download,
   History,
   KeyRound,
+  Loader2,
   MapPin,
   Pencil,
   Plus,
   RotateCcw,
+  ScanFace,
   ShieldCheck,
   Trash2,
   UserCog,
@@ -17,6 +20,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, getMemorySessionToken } from '../lib/api.ts';
 import { BranchGeofenceMap } from './BranchGeofenceMap.tsx';
+import { FaceEnrollmentModal } from './FaceEnrollmentModal.tsx';
 import type {
   AuditLog,
   AuthUser,
@@ -140,6 +144,17 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
   const [employees, setEmployees] = useState<any[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [backups, setBackups] = useState<BackupRecord[]>([]);
+  const [storageStatus, setStorageStatus] = useState<{
+    storageMode: 'hybrid' | 'local' | 'cloud';
+    localActive: boolean;
+    configured: boolean;
+    tableReady: boolean;
+    remoteRows: number;
+    companiesInCloud: number;
+    companiesInLocal: number;
+    message: string;
+  } | null>(null);
+  const [syncingStorage, setSyncingStorage] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -270,6 +285,18 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
 
   // Policy Form
   const [polState, setPolState] = useState<any>(null);
+  const [faceTargetEmp, setFaceTargetEmp] = useState<any | null>(null);
+  const [uFaceData, setUFaceData] = useState<{ descriptor: number[]; photoUrl: string } | null>(null);
+  const [empFaceData, setEmpFaceData] = useState<{ descriptor: number[]; photoUrl: string } | null>(null);
+  const [localFaceModalFor, setLocalFaceModalFor] = useState<'user' | 'emp' | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    type: 'user' | 'employee';
+    id: string;
+    name: string;
+    subtitle: string;
+    hasEmployee?: boolean;
+  } | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     if (policy) setPolState(policy);
@@ -306,18 +333,31 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
     setBackups(res.backups || []);
   }, []);
 
+  const loadStorageStatus = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/system/storage-check');
+      setStorageStatus(res);
+    } catch {
+      // ignore non-critical status fetch error
+    }
+  }, []);
+
   useEffect(() => {
     setErrorMsg(null);
     if (section === 'users') loadUsers();
     if (section === 'org') loadEmployees();
     if (section === 'audit') loadAudit();
-    if (section === 'backups') loadBackups();
-  }, [section, schedules, loadUsers, loadEmployees, loadAudit, loadBackups]);
+    if (section === 'backups') {
+      loadBackups();
+      loadStorageStatus();
+    }
+  }, [section, schedules, loadUsers, loadEmployees, loadAudit, loadBackups, loadStorageStatus]);
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setStatusMsg(null);
+    const shouldLinkEmp = uRole === 'employee' || uLinkEmployee;
     try {
       await apiFetch('/api/users', {
         method: 'POST',
@@ -327,13 +367,15 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
           password: uPassword,
           role: uRole,
           branchId: uBranch || branches[0]?.id || null,
-          createEmployeeProfile: uRole === 'employee' || uLinkEmployee,
+          createEmployeeProfile: shouldLinkEmp,
           employeeNumber: uEmpNum,
           positionTitle: uPos,
           departmentId: uDept || departments[0]?.id,
           scheduleId: uSched || schedules[0]?.id,
           pin: uPin,
           allowFieldException: uFieldEx,
+          faceDescriptor: shouldLinkEmp && uFaceData ? uFaceData.descriptor : undefined,
+          facePhotoUrl: shouldLinkEmp && uFaceData ? uFaceData.photoUrl : undefined,
         }),
       });
       setShowUserForm(false);
@@ -342,8 +384,12 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
       setUPassword('');
       setUEmpNum('');
       setUPos('');
-      setStatusMsg(`User account created with ${ROLE_DISPLAY[uRole]} access.`);
+      setUFaceData(null);
+      setStatusMsg(
+        `User account created with ${ROLE_DISPLAY[uRole]} access${shouldLinkEmp && uFaceData ? ' and Face ID enrolled' : ''}.`
+      );
       loadUsers();
+      if (shouldLinkEmp) loadEmployees();
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to create user');
     }
@@ -497,8 +543,11 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
           scheduleId: empSched || schedules[0]?.id,
           pin: empPin,
           allowFieldException: empFieldEx,
+          faceDescriptor: empFaceData?.descriptor,
+          facePhotoUrl: empFaceData?.photoUrl,
         }),
       });
+      const hadFace = Boolean(empFaceData);
       setShowEmpForm(false);
       setEmpNum('');
       setFirstName('');
@@ -506,11 +555,53 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
       setEmpEmail('');
       setEmpPassword('');
       setEmpPos('');
-      setStatusMsg('Employee created.');
+      setEmpFaceData(null);
+      setStatusMsg(hadFace ? 'Employee created with Face ID enrolled.' : 'Employee created.');
       loadEmployees();
+      loadUsers();
       onRefreshOrg();
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to create employee');
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setDeleting(true);
+    try {
+      const endpoint =
+        deleteTarget.type === 'user'
+          ? `/api/users/${deleteTarget.id}`
+          : `/api/employees/${deleteTarget.id}`;
+      const res = await apiFetch<{
+        ok: boolean;
+        deletedCounts?: {
+          attendanceRecords?: number;
+          flags?: number;
+          requests?: number;
+          devices?: number;
+          notifications?: number;
+        };
+      }>(endpoint, { method: 'DELETE' });
+      const c = res?.deletedCounts;
+      const summaryParts: string[] = [];
+      if (c?.attendanceRecords) summaryParts.push(`${c.attendanceRecords} attendance log(s)`);
+      if (c?.flags) summaryParts.push(`${c.flags} flag(s)`);
+      if (c?.requests) summaryParts.push(`${c.requests} request(s)`);
+      if (c?.devices) summaryParts.push(`${c.devices} device(s)`);
+      const detail = summaryParts.length > 0 ? ` Removed related: ${summaryParts.join(', ')}.` : '';
+      setStatusMsg(`Deleted "${deleteTarget.name}" and linked records cleanly.${detail}`);
+      if (editingUser?.id === deleteTarget.id) setEditingUser(null);
+      if (editingEmp?.id === deleteTarget.id) setEditingEmp(null);
+      setDeleteTarget(null);
+      await Promise.all([loadUsers(), loadEmployees()]);
+      onRefreshOrg();
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Failed to delete record');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -541,6 +632,18 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
       onRefreshOrg();
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to assign schedule');
+    }
+  };
+
+  const handleResetFaceId = async (emp: any) => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      await apiFetch(`/api/employees/${emp.id}/face-id`, { method: 'DELETE' });
+      setStatusMsg(`Reset Face ID for ${emp.first_name} ${emp.last_name}. They can enroll again anytime.`);
+      await loadEmployees();
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Failed to reset Face ID');
     }
   };
 
@@ -880,6 +983,23 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
     }
   };
 
+  const handleSyncNow = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setSyncingStorage(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string; storage?: typeof storageStatus }>('/api/system/sync-now', {
+        method: 'POST',
+      });
+      if (res.storage) setStorageStatus(res.storage);
+      setStatusMsg(res.message || 'Database sync completed.');
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Failed to sync with Supabase Cloud.');
+    } finally {
+      setSyncingStorage(false);
+    }
+  };
+
   const handleValidateBackup = async (id: string) => {
     setErrorMsg(null);
     try {
@@ -1122,6 +1242,48 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
                       <input type="checkbox" checked={uFieldEx} onChange={(e) => setUFieldEx(e.target.checked)} />
                       Allow Field Geofence Exception
                     </label>
+                  </div>
+                  <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                    <div className="flex items-center gap-3 min-w-0">
+                      {uFaceData?.photoUrl ? (
+                        <img
+                          src={uFaceData.photoUrl}
+                          alt="Captured face preview"
+                          className="w-10 h-10 rounded-lg object-cover border border-emerald-300 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-10 h-10 rounded-lg bg-white border border-slate-200 flex items-center justify-center shrink-0">
+                          <ScanFace className="w-5 h-5 text-slate-400" />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-800">
+                          {uFaceData ? 'Face ID captured (ready to save)' : 'Face ID Registration (Optional)'}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          Supports front &amp; back camera to enroll this employee now.
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setLocalFaceModalFor('user')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-semibold cursor-pointer"
+                      >
+                        <ScanFace className="w-3.5 h-3.5" />
+                        {uFaceData ? 'Re-capture Face ID' : 'Register Face ID'}
+                      </button>
+                      {uFaceData && (
+                        <button
+                          type="button"
+                          onClick={() => setUFaceData(null)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-600 hover:text-red-600 font-medium cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               )}
@@ -1370,14 +1532,36 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
                           {u.is_active ? 'Active' : 'Suspended'}
                         </span>
                       </td>
-                      <td className="py-3 px-4 text-right">
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
                         {canManageTarget ? (
-                          <button
-                            onClick={() => openEditUser(u)}
-                            className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
-                          >
-                            Edit / Reset Password
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditUser(u)}
+                              className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+                            >
+                              Edit / Reset Password
+                            </button>
+                            {isSuperAdmin && u.id !== currentUser.id && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDeleteTarget({
+                                    type: 'user',
+                                    id: u.id,
+                                    name: u.full_name,
+                                    subtitle: `${ROLE_DISPLAY[u.role]} · ${u.email}`,
+                                    hasEmployee: Boolean(u.employee_id),
+                                  })
+                                }
+                                title={`Delete ${u.full_name} and all related records`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 bg-white text-red-600 hover:bg-red-50 font-medium cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                Delete
+                              </button>
+                            )}
+                          </div>
                         ) : (
                           <span className="text-slate-400">System Admin only</span>
                         )}
@@ -1487,6 +1671,48 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
                     <input type="checkbox" checked={empFieldEx} onChange={(e) => setEmpFieldEx(e.target.checked)} />
                     Allow Field Geofence Exception
                   </label>
+                  <div className="sm:col-span-2 lg:col-span-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                    <div className="flex items-center gap-3 min-w-0">
+                      {empFaceData?.photoUrl ? (
+                        <img
+                          src={empFaceData.photoUrl}
+                          alt="Captured face preview"
+                          className="w-10 h-10 rounded-lg object-cover border border-emerald-300 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-10 h-10 rounded-lg bg-white border border-slate-200 flex items-center justify-center shrink-0">
+                          <ScanFace className="w-5 h-5 text-slate-400" />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-800">
+                          {empFaceData ? 'Face ID captured (ready to save)' : 'Face ID Registration (Optional)'}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          Capture 3 angles using either the front or back camera before saving.
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setLocalFaceModalFor('emp')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-semibold cursor-pointer"
+                      >
+                        <ScanFace className="w-3.5 h-3.5" />
+                        {empFaceData ? 'Re-capture Face ID' : 'Register Face ID'}
+                      </button>
+                      {empFaceData && (
+                        <button
+                          type="button"
+                          onClick={() => setEmpFaceData(null)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-600 hover:text-red-600 font-medium cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
                   <button type="submit" className="sm:col-span-2 lg:col-span-3 px-4 py-2 rounded-lg bg-[#064E3B] text-white font-semibold cursor-pointer">
                     Save Employee
                   </button>
@@ -1616,13 +1842,14 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
               )}
 
               <div className="bg-white rounded-2xl border border-slate-200 w-full min-w-0 overflow-x-auto">
-                <table className="w-full min-w-[780px] text-left text-xs">
+                <table className="w-full min-w-[920px] text-left text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
                       <th className="py-3 px-4 font-semibold">Employee</th>
                       <th className="py-3 px-4 font-semibold">Role · Position</th>
                       <th className="py-3 px-4 font-semibold">Branch · Dept</th>
                       <th className="py-3 px-4 font-semibold">Schedule</th>
+                      <th className="py-3 px-4 font-semibold">Face ID</th>
                       <th className="py-3 px-4 font-semibold text-right">Field Exception</th>
                       <th className="py-3 px-4 font-semibold text-right">Manage</th>
                     </tr>
@@ -1630,7 +1857,7 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
                   <tbody className="divide-y divide-slate-100">
                     {employees.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-8 text-center text-slate-500">
+                        <td colSpan={7} className="py-8 text-center text-slate-500">
                           No employees registered yet.
                         </td>
                       </tr>
@@ -1663,6 +1890,38 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
                                 ))}
                               </select>
                             </td>
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              <div className="flex flex-col gap-1">
+                                <span
+                                  className={`text-xs font-semibold ${
+                                    emp.face_enrolled ? 'text-emerald-700' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {emp.face_enrolled ? 'Enrolled' : 'Not enrolled'}
+                                </span>
+                                {canEditEmp && (
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => setFaceTargetEmp(emp)}
+                                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                                    >
+                                      <ScanFace className="w-3 h-3" />
+                                      {emp.face_enrolled ? 'Re-enroll' : 'Enroll'}
+                                    </button>
+                                    {Boolean(emp.face_enrolled) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleResetFaceId(emp)}
+                                        className="text-[11px] font-semibold text-red-600 hover:underline cursor-pointer"
+                                      >
+                                        Reset
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            </td>
                             <td className="py-3 px-4 text-right">
                               <button
                                 onClick={() => handleToggleFieldException(emp)}
@@ -1675,16 +1934,37 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
                                 {emp.allow_field_exception ? 'Granted' : 'Office Only'}
                               </button>
                             </td>
-                            <td className="py-3 px-4 text-right">
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
                               {canEditEmp ? (
-                                <button
-                                  type="button"
-                                  onClick={() => openEditEmployee(emp)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
-                                >
-                                  <Pencil className="w-3 h-3" />
-                                  Edit
-                                </button>
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditEmployee(emp)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                    Edit
+                                  </button>
+                                  {emp.profile_id !== currentUser.id && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setDeleteTarget({
+                                          type: 'employee',
+                                          id: emp.id,
+                                          name: `${emp.first_name} ${emp.last_name}`.trim(),
+                                          subtitle: `#${emp.employee_number} · ${emp.email}`,
+                                          hasEmployee: true,
+                                        })
+                                      }
+                                      title={`Delete ${emp.first_name} ${emp.last_name} and all related records`}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 bg-white text-red-600 hover:bg-red-50 font-medium cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      Delete
+                                    </button>
+                                  )}
+                                </div>
                               ) : (
                                 <span className="text-slate-400">Admin only</span>
                               )}
@@ -2491,6 +2771,18 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono"
               />
             </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Face ID Match Threshold (0.35–0.75, lower is stricter)</label>
+              <input
+                type="number"
+                step="0.01"
+                min={0.35}
+                max={0.75}
+                value={polState.face_match_threshold ?? 0.55}
+                onChange={(e) => setPolState({ ...polState, face_match_threshold: Number(e.target.value) })}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono"
+              />
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-6 pt-2 text-sm text-slate-700">
@@ -2509,6 +2801,14 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
                 onChange={(e) => setPolState({ ...polState, require_selfie_pose: e.target.checked })}
               />
               Require Random Pose Selfie Verification
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={polState.require_face_match !== 0 && polState.require_face_match !== false}
+                onChange={(e) => setPolState({ ...polState, require_face_match: e.target.checked })}
+              />
+              Verify Selfie Against Registered Face ID (flag mismatches for HR)
             </label>
             <label className="flex items-center gap-2 cursor-pointer">
               <input
@@ -2576,6 +2876,42 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
             </button>
           </div>
 
+          {storageStatus && (
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-slate-900">
+                  <Database className="w-4 h-4 text-emerald-700 shrink-0" />
+                  Database Storage Mode:{' '}
+                  <span className="text-emerald-700">
+                    {storageStatus.storageMode === 'local'
+                      ? 'Local SQLite Only'
+                      : storageStatus.configured && storageStatus.tableReady
+                        ? 'Cloud (Supabase) + Local SQLite'
+                        : 'Local SQLite (Cloud not configured)'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600">{storageStatus.message}</p>
+                <div className="text-[11px] text-slate-500 font-mono">
+                  Local DB: Active ({storageStatus.companiesInLocal} company) · Cloud DB:{' '}
+                  {storageStatus.tableReady
+                    ? `Connected (${storageStatus.remoteRows} rows, ${storageStatus.companiesInCloud} company)`
+                    : 'Off / Stand-by'}
+                </div>
+              </div>
+              {storageStatus.storageMode !== 'local' && storageStatus.configured && (
+                <button
+                  type="button"
+                  disabled={syncingStorage}
+                  onClick={handleSyncNow}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold cursor-pointer shrink-0 disabled:opacity-60"
+                >
+                  {syncingStorage ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
+                  {syncingStorage ? 'Syncing…' : 'Sync Cloud Now'}
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="bg-white rounded-2xl border border-slate-200 w-full min-w-0 overflow-x-auto">
             <table className="w-full min-w-[720px] text-left text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
@@ -2634,6 +2970,98 @@ export const HrOrgAndSystemPanel: React.FC<HrOrgAndSystemPanelProps> = ({
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      <FaceEnrollmentModal
+        open={Boolean(faceTargetEmp)}
+        onClose={() => setFaceTargetEmp(null)}
+        targetEmployeeId={faceTargetEmp?.id}
+        targetEmployeeName={
+          faceTargetEmp ? `${faceTargetEmp.first_name} ${faceTargetEmp.last_name}`.trim() : undefined
+        }
+        isReEnroll={Boolean(faceTargetEmp?.face_enrolled)}
+        defaultFacingMode="environment"
+        onEnrolled={() => {
+          setStatusMsg(
+            `Face ID saved for ${faceTargetEmp?.first_name || 'employee'} ${faceTargetEmp?.last_name || ''}.`
+          );
+          setFaceTargetEmp(null);
+          loadEmployees();
+        }}
+      />
+
+      <FaceEnrollmentModal
+        open={Boolean(localFaceModalFor)}
+        onClose={() => setLocalFaceModalFor(null)}
+        targetEmployeeName={
+          localFaceModalFor === 'user'
+            ? uFullName.trim() || 'New User'
+            : `${firstName} ${lastName}`.trim() || 'New Employee'
+        }
+        defaultFacingMode="environment"
+        onLocalCapture={(result) => {
+          if (localFaceModalFor === 'user') {
+            setUFaceData(result);
+            setStatusMsg('Face ID captured. Click "Create User Account" to save it.');
+          } else {
+            setEmpFaceData(result);
+            setStatusMsg('Face ID captured. Click "Save Employee" to save it.');
+          }
+          setLocalFaceModalFor(null);
+        }}
+      />
+
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-confirm-title"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-50 border border-red-200 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5 text-red-600" />
+              </div>
+              <div className="min-w-0">
+                <h3 id="delete-confirm-title" className="text-base font-bold text-slate-900">
+                  Delete {deleteTarget.type === 'user' ? 'User Account' : 'Employee'}?
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5 break-words">
+                  <span className="font-semibold text-slate-800">{deleteTarget.name}</span> · {deleteTarget.subtitle}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-red-50/70 border border-red-200/80 p-3 text-xs text-red-900 leading-relaxed">
+              This will permanently remove this {deleteTarget.type === 'user' ? 'user account' : 'employee profile'}
+              {deleteTarget.type === 'user' && deleteTarget.hasEmployee ? ', linked employee profile,' : ''}
+              {deleteTarget.type === 'employee' ? ', linked login account,' : ''} and all related records
+              (attendance logs, selfies, flags, leave/overtime/correction requests, notifications, and registered devices)
+              so no broken database links remain. This action cannot be undone.
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {deleting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                {deleting ? 'Deleting…' : 'Delete Permanently'}
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -11,6 +11,7 @@ import {
   MapPin,
   QrCode,
   RefreshCw,
+  ScanFace,
   ShieldAlert,
   Smartphone,
   Undo2,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, getDeviceFingerprint, useRealtimeSocket, useServerClock } from '../lib/api.ts';
 import { CameraPoseCapture } from './CameraPoseCapture.tsx';
+import { FaceEnrollmentModal } from './FaceEnrollmentModal.tsx';
 import type {
   AttendanceRecord,
   AuthUser,
@@ -45,6 +47,7 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
 
   const [employee, setEmployee] = useState<any>(null);
   const [effectiveSchedule, setEffectiveSchedule] = useState<any>(null);
+  const [companyTimezone, setCompanyTimezone] = useState<string>('Asia/Manila');
   const [todayPunches, setTodayPunches] = useState<AttendanceRecord[]>([]);
   const [devices, setDevices] = useState<RegisteredDevice[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
@@ -95,8 +98,15 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
   const [punchErrorMsg, setPunchErrorMsg] = useState<string | null>(null);
 
   // Recent punch Undo banner (30s)
-  const [lastUndoablePunch, setLastUndoablePunch] = useState<{ id: string; timeLabel: string; branch: string; expiresAt: number } | null>(null);
+  const [lastUndoablePunch, setLastUndoablePunch] = useState<{
+    id: string;
+    timeLabel: string;
+    branch: string;
+    expiresAt: number;
+    faceMatch?: { status: string; score: number | null; distance: number | null } | null;
+  } | null>(null);
   const [undoSecondsLeft, setUndoSecondsLeft] = useState(0);
+  const [faceEnrollOpen, setFaceEnrollOpen] = useState(false);
 
   // QR Webcam scanner
   const qrVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -117,6 +127,7 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
       setEmployee(data.employee);
       setEffectiveSchedule(data.effectiveSchedule || null);
       setTodayPunches(data.todayPunches || []);
+      if (data.companyTimezone) setCompanyTimezone(data.companyTimezone);
       setDevices(data.devices || []);
       setNotifications(data.notifications || []);
     } catch (err: any) {
@@ -311,6 +322,35 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
   const isOnLunchBreak = hasTimeInToday && hasAmOutToday && !hasPmInToday && !hasTimeOutToday;
   const isClockedIn = hasTimeInToday && !hasTimeOutToday;
 
+  const parseHHMMClient = (hhmm?: string | null, fallback = 0) => {
+    if (!hhmm || !hhmm.includes(':')) return fallback;
+    const [h, m] = hhmm.split(':').map(Number);
+    return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+  };
+
+  const getCompanyNowMinutes = () => {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: companyTimezone || 'Asia/Manila',
+        hour12: false,
+        hour: '2-digit',
+        minute: '2-digit',
+      }).formatToParts(serverNow);
+      const hRaw = Number(parts.find((p) => p.type === 'hour')?.value || 0);
+      const m = Number(parts.find((p) => p.type === 'minute')?.value || 0);
+      return (hRaw === 24 ? 0 : hRaw) * 60 + m;
+    } catch {
+      return serverNow.getHours() * 60 + serverNow.getMinutes();
+    }
+  };
+
+  const nowLocalMin = getCompanyNowMinutes();
+  const isNightShift = effectiveSchedule?.shiftType === 'night';
+  const schedPmInMin = parseHHMMClient(effectiveSchedule?.pmIn, 13 * 60);
+  const schedPmOutMin = parseHHMMClient(effectiveSchedule?.pmOut, 17 * 60);
+  const isAfternoonPhase = !isNightShift && nowLocalMin >= schedPmInMin;
+  const isEndOfShiftPhase = !isNightShift && nowLocalMin >= schedPmOutMin - 60;
+
   const formatTime12Short = (hhmm?: string | null) => {
     if (!hhmm || !hhmm.includes(':')) return '—';
     const [hStr, mStr] = hhmm.split(':');
@@ -449,6 +489,9 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
     frameNeutralUrl: string;
     framePoseUrl: string;
     livenessMotionScore: number;
+    faceDescriptor?: number[] | null;
+    faceDetected?: boolean;
+    faceConfidence?: number;
   }) => {
     setPunchErrorMsg(null);
     // Use real GPS if inside/provided, otherwise branch coordinates for office test, or +0.15 deg (~16.4 km away) if simulating remote!
@@ -460,7 +503,11 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
       : coords?.lng ?? employee?.branch_lng ?? 121.0615;
 
     try {
-      const res = await apiFetch<{ record: AttendanceRecord; flagged: boolean }>('/api/attendance/punch', {
+      const res = await apiFetch<{
+        record: AttendanceRecord;
+        flagged: boolean;
+        faceMatch?: { status: string; score: number | null; distance: number | null };
+      }>('/api/attendance/punch', {
         method: 'POST',
         body: JSON.stringify({
           qrToken: qrInput,
@@ -481,6 +528,7 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
         timeLabel: new Date(res.record.server_timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         branch: res.record.branch_name || employee?.branch_name || 'Office',
         expiresAt: Date.now() + 30000,
+        faceMatch: res.faceMatch || null,
       });
       setUndoSecondsLeft(30);
       loadSummary();
@@ -646,21 +694,61 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
 
               {/* 30-second Undo Banner */}
               {lastUndoablePunch && (
-                <div className="p-3.5 rounded-xl bg-emerald-950/90 border border-emerald-500/50 flex items-center justify-between gap-3">
+                <div
+                  className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 ${
+                    lastUndoablePunch.faceMatch?.status === 'mismatch' || lastUndoablePunch.faceMatch?.status === 'no_face'
+                      ? 'bg-amber-950/90 border-amber-500/60'
+                      : 'bg-emerald-950/90 border-emerald-500/50'
+                  }`}
+                >
                   <div>
-                    <div className="text-xs font-semibold text-emerald-300">
+                    <div
+                      className={`text-xs font-semibold ${
+                        lastUndoablePunch.faceMatch?.status === 'mismatch' || lastUndoablePunch.faceMatch?.status === 'no_face'
+                          ? 'text-amber-300'
+                          : 'text-emerald-300'
+                      }`}
+                    >
                       Time is recorded · {lastUndoablePunch.timeLabel}
                     </div>
-                    <div className="text-[11px] text-emerald-200/70">
+                    <div className="text-[11px] text-emerald-100/80">
                       {lastUndoablePunch.branch} · server time
+                      {lastUndoablePunch.faceMatch?.status === 'matched' &&
+                        ` · Face ID Verified (${lastUndoablePunch.faceMatch.score ?? 100}%)`}
+                      {lastUndoablePunch.faceMatch?.status === 'mismatch' &&
+                        ` · Face ID Mismatch (${lastUndoablePunch.faceMatch.score ?? 0}%) — Flagged for HR`}
+                      {lastUndoablePunch.faceMatch?.status === 'no_face' &&
+                        ' · No Face Detected — Flagged for HR'}
                     </div>
                   </div>
                   <button
                     onClick={handleUndoRecent}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium cursor-pointer"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium cursor-pointer shrink-0"
                   >
                     <Undo2 className="w-3.5 h-3.5" />
                     Undo ({undoSecondsLeft}s)
+                  </button>
+                </div>
+              )}
+
+              {/* Face ID Enrollment Prompt Banner */}
+              {!employee?.face_enrolled && (
+                <div className="p-3.5 rounded-xl bg-emerald-950/80 border border-emerald-500/50 text-emerald-100 text-xs flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <ScanFace className="w-4 h-4 text-emerald-300 shrink-0" />
+                      Register Face ID for selfie verification
+                    </div>
+                    <p className="text-emerald-200/80 leading-relaxed">
+                      Enroll your face once so every clock-in selfie verifies your identity automatically.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setFaceEnrollOpen(true)}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs cursor-pointer shrink-0"
+                  >
+                    Register Face ID
                   </button>
                 </div>
               )}
@@ -721,16 +809,75 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
                     Duplicate punches on the same date are blocked. Use Correction for adjustments.
                   </p>
                 </div>
+              ) : isEndOfShiftPhase && (hasTimeInToday || hasPmInToday) ? (
+                <div className="space-y-2">
+                  <button
+                    onClick={() => openPunchFlow('time_out')}
+                    disabled={checkingPunch}
+                    className="w-full min-h-[52px] rounded-xl bg-white text-[#064E3B] hover:bg-emerald-50 disabled:opacity-60 font-bold text-base transition-colors flex items-center justify-center gap-2.5 shadow-sm cursor-pointer"
+                  >
+                    <QrCode className="w-5 h-5" />
+                    {checkingPunch ? 'Checking attendance…' : 'PM Time Out (Scan Kiosk QR)'}
+                  </button>
+                  {!hasPmInToday && (
+                    <button
+                      onClick={() => openPunchFlow('break_end')}
+                      disabled={checkingPunch}
+                      className="w-full py-2 rounded-xl bg-emerald-900/60 hover:bg-emerald-900 border border-emerald-700/70 text-emerald-100 text-xs font-semibold cursor-pointer"
+                    >
+                      Record PM Time In Instead
+                    </button>
+                  )}
+                  {(!hasAmOutToday || !hasPmInToday) && (
+                    <p className="text-[11px] text-emerald-200/80 text-center">
+                      Skipped morning/lunch punches remain blank. Use Correction if an adjustment is needed.
+                    </p>
+                  )}
+                </div>
+              ) : isAfternoonPhase && !hasPmInToday ? (
+                <div className="space-y-2">
+                  <button
+                    onClick={() => openPunchFlow('break_end')}
+                    disabled={checkingPunch}
+                    className="w-full min-h-[52px] rounded-xl bg-white text-[#064E3B] hover:bg-emerald-50 disabled:opacity-60 font-bold text-base transition-colors flex items-center justify-center gap-2.5 shadow-sm cursor-pointer"
+                  >
+                    <QrCode className="w-5 h-5" />
+                    {checkingPunch ? 'Checking attendance…' : 'PM Time In (Scan Kiosk QR)'}
+                  </button>
+                  <button
+                    onClick={() => openPunchFlow('time_out')}
+                    disabled={checkingPunch}
+                    className="w-full py-2 rounded-xl bg-emerald-900/60 hover:bg-emerald-900 border border-emerald-700/70 text-emerald-100 text-xs font-semibold cursor-pointer"
+                  >
+                    End Shift Now (PM Time Out)
+                  </button>
+                  {(!hasTimeInToday || !hasAmOutToday) && (
+                    <p className="text-[11px] text-emerald-200/80 text-center">
+                      Forgotten morning punches stay blank automatically.
+                    </p>
+                  )}
+                </div>
               ) : !hasTimeInToday ? (
-                <button
-                  onClick={() => openPunchFlow('time_in')}
-                  disabled={checkingPunch}
-                  className="w-full min-h-[52px] rounded-xl bg-white text-[#064E3B] hover:bg-emerald-50 disabled:opacity-60 font-bold text-base transition-colors flex items-center justify-center gap-2.5 shadow-sm cursor-pointer"
-                >
-                  <QrCode className="w-5 h-5" />
-                  {checkingPunch ? 'Checking attendance…' : 'AM Time In (Scan Kiosk QR)'}
-                </button>
-              ) : !hasAmOutToday ? (
+                <div className="space-y-2">
+                  <button
+                    onClick={() => openPunchFlow('time_in')}
+                    disabled={checkingPunch}
+                    className="w-full min-h-[52px] rounded-xl bg-white text-[#064E3B] hover:bg-emerald-50 disabled:opacity-60 font-bold text-base transition-colors flex items-center justify-center gap-2.5 shadow-sm cursor-pointer"
+                  >
+                    <QrCode className="w-5 h-5" />
+                    {checkingPunch ? 'Checking attendance…' : 'AM Time In (Scan Kiosk QR)'}
+                  </button>
+                  {isAfternoonPhase && (
+                    <button
+                      onClick={() => openPunchFlow('time_out')}
+                      disabled={checkingPunch}
+                      className="w-full py-2 rounded-xl bg-emerald-900/60 hover:bg-emerald-900 border border-emerald-700/70 text-emerald-100 text-xs font-semibold cursor-pointer"
+                    >
+                      PM Time Out (Leave AM Blank)
+                    </button>
+                  )}
+                </div>
+              ) : !hasAmOutToday && !isAfternoonPhase ? (
                 <div className="space-y-2">
                   <button
                     onClick={() => openPunchFlow('break_start')}
@@ -855,6 +1002,23 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
                             <span className="text-xs text-slate-500 ml-2">
                               {p.kiosk_name || p.branch_name} · {p.verification_status}
                             </span>
+                            {p.face_match_status && p.face_match_status !== 'not_enrolled' && (
+                              <span
+                                className={`text-[11px] font-semibold ml-2 ${
+                                  p.face_match_status === 'matched'
+                                    ? 'text-emerald-700'
+                                    : p.face_match_status === 'mismatch'
+                                    ? 'text-red-600'
+                                    : 'text-amber-700'
+                                }`}
+                              >
+                                {p.face_match_status === 'matched'
+                                  ? `Face ID Verified${typeof p.face_match_score === 'number' ? ` (${p.face_match_score}%)` : ''}`
+                                  : p.face_match_status === 'mismatch'
+                                  ? `Face Mismatch${typeof p.face_match_score === 'number' ? ` (${p.face_match_score}%)` : ''}`
+                                  : 'No Face Detected'}
+                              </span>
+                            )}
                           </div>
                         </div>
                         <div className="text-right">
@@ -877,7 +1041,25 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
 
               {/* Security Verification Status */}
               <div className="rounded-2xl bg-white border border-slate-200 p-5 divide-y divide-slate-100">
-                <div className="pb-3 flex items-center justify-between">
+                <div className="pb-3 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-3">
+                    <ScanFace className="w-4 h-4 text-slate-500" />
+                    <span className="text-sm font-medium text-slate-800">Face ID Biometric</span>
+                  </div>
+                  {employee?.face_enrolled ? (
+                    <span className="text-xs font-medium text-emerald-700">Enrolled</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setFaceEnrollOpen(true)}
+                      className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+                    >
+                      Register Now →
+                    </button>
+                  )}
+                </div>
+
+                <div className="py-3 flex items-center justify-between">
                   <div className="flex items-center gap-3">
                     <Camera className="w-4 h-4 text-slate-500" />
                     <span className="text-sm font-medium text-slate-800">Camera &amp; Pose Check</span>
@@ -988,7 +1170,7 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
                       )}
                     </div>
                     <div className="text-xs font-mono tabular-nums text-slate-700 flex flex-wrap items-center gap-x-3 gap-y-1">
-                      {day.amArrival || day.pmArrival || day.pmDeparture ? (
+                      {day.amArrival || day.amDeparture || day.pmArrival || day.pmDeparture ? (
                         <>
                           <span>
                             <span className="font-sans text-slate-400 mr-1">AM:</span>
@@ -997,28 +1179,28 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
                             )}
                             <span
                               className={
-                                day.amInLate ? 'text-red-600 font-bold bg-red-50 px-1 rounded' : ''
+                                day.amInLate ? 'text-red-600 font-bold bg-red-50 px-1 rounded' : 'inline-block min-w-[2.5rem]'
                               }
                             >
-                              {day.amArrival || '—'}
+                              {day.amArrival || ''}
                             </span>
                             <span className="mx-1 text-slate-400">–</span>
-                            <span>{day.amDeparture || '—'}</span>
+                            <span className="inline-block min-w-[2.5rem]">{day.amDeparture || ''}</span>
                           </span>
                           <span>
                             <span className="font-sans text-slate-400 mr-1">PM:</span>
                             <span
                               className={
-                                day.pmInLate ? 'text-red-600 font-bold bg-red-50 px-1 rounded' : ''
+                                day.pmInLate ? 'text-red-600 font-bold bg-red-50 px-1 rounded' : 'inline-block min-w-[2.5rem]'
                               }
                             >
-                              {day.pmArrival || '—'}
+                              {day.pmArrival || ''}
                             </span>
                             <span className="mx-1 text-slate-400">–</span>
                             {day.pmDepartureOriginal && (
                               <span className="line-through text-slate-400 mr-1.5">{day.pmDepartureOriginal}</span>
                             )}
-                            <span>{day.pmDeparture || '—'}</span>
+                            <span className="inline-block min-w-[2.5rem]">{day.pmDeparture || ''}</span>
                           </span>
                         </>
                       ) : (
@@ -1273,6 +1455,39 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
             </div>
 
             <div className="lg:col-span-7 min-w-0 space-y-6">
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {employee?.face_photo_url ? (
+                      <img
+                        src={employee.face_photo_url}
+                        alt="Registered Face ID"
+                        className="w-12 h-12 rounded-xl object-cover border border-emerald-200 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-12 h-12 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0">
+                        <ScanFace className="w-6 h-6 text-emerald-700" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <h3 className="text-base font-bold text-slate-900">Face ID Registration</h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {employee?.face_enrolled
+                          ? `Enrolled${employee.face_enrolled_at ? ` on ${new Date(employee.face_enrolled_at).toLocaleDateString()}` : ''}. Used to verify every clock-in selfie.`
+                          : 'Not yet registered. Enroll your face so selfies match your profile automatically.'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setFaceEnrollOpen(true)}
+                    className="px-3.5 py-2 rounded-lg bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-semibold cursor-pointer shrink-0"
+                  >
+                    {employee?.face_enrolled ? 'Re-enroll Face ID' : 'Register Face ID'}
+                  </button>
+                </div>
+              </div>
+
               <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4 min-w-0">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0">
@@ -1746,6 +1961,15 @@ export const EmployeeMobileView: React.FC<EmployeeMobileViewProps> = ({ user }) 
           </div>
         </div>
       )}
+
+      <FaceEnrollmentModal
+        open={faceEnrollOpen}
+        onClose={() => setFaceEnrollOpen(false)}
+        isReEnroll={Boolean(employee?.face_enrolled)}
+        onEnrolled={() => {
+          loadSummary();
+        }}
+      />
     </div>
   );
 };

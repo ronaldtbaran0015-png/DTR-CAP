@@ -11,7 +11,8 @@ import { calculateTimesheets } from './src/server/dtrCalculator.ts';
 import { computeExpectedDailyMinutes, parseDayArray, parseHHMM, resolveEffectiveScheduleForDate } from './src/server/scheduleResolver.ts';
 import { createDatabaseBackup, listBackups, resolveBackupFile, restoreBackup, validateBackup } from './src/server/backupService.ts';
 import { checkSupabaseConnection, hydrateFromSupabase, isSupabaseSyncEnabled, pullUpdatesFromSupabase, pushChangesToSupabase, scheduleSupabaseSync } from './src/server/supabaseSync.ts';
-import { isResendConfigured, sendPasswordResetEmail } from './src/server/email.ts';
+import { checkResendConfiguration, isResendConfigured, sendPasswordResetEmail } from './src/server/email.ts';
+import { formatCompanyTimeShort, getCompanyDateString, getCompanyMinutesOfDay, getCompanyTimezone } from './src/server/timeUtils.ts';
 import type { AuthUser, UserRole } from './src/types/dtr.ts';
 
 initializeDatabase();
@@ -197,6 +198,158 @@ function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number)
   return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
 }
 
+function parseFaceDescriptor(raw: unknown): number[] | null {
+  let arr: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      arr = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(arr) || arr.length !== 128) return null;
+  const out: number[] = [];
+  for (let i = 0; i < 128; i++) {
+    const v = Number(arr[i]);
+    if (!Number.isFinite(v) || Math.abs(v) > 10) return null;
+    out.push(v);
+  }
+  return out;
+}
+
+function euclideanFaceDistance(a: number[], b: number[]): number {
+  let sum = 0;
+  for (let i = 0; i < 128; i++) {
+    const d = a[i] - b[i];
+    sum += d * d;
+  }
+  return Number(Math.sqrt(sum).toFixed(4));
+}
+
+function faceDistanceToScore(distance: number): number {
+  const normalized = Math.max(0, Math.min(1, (distance - 0.15) / 0.85));
+  return Math.round((1 - normalized) * 100);
+}
+
+function isSafeImageDataUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 500000) return null;
+  if (!/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function isSafeEvidenceImage(raw: unknown, fallback: string): string {
+  const dataUrl = isSafeImageDataUrl(raw);
+  if (dataUrl) return dataUrl;
+  return fallback;
+}
+
+function verifyEmployeeFace(
+  policy: any,
+  emp: any,
+  submittedDescriptorRaw: unknown,
+  faceDetectedRaw: unknown
+): {
+  status: 'matched' | 'mismatch' | 'no_face' | 'not_enrolled';
+  score: number | null;
+  distance: number | null;
+  flag: { type: string; severity: 'low' | 'medium' | 'high'; reason: string } | null;
+} {
+  const storedDescriptor = parseFaceDescriptor(emp?.face_descriptor);
+  if (!storedDescriptor) {
+    return { status: 'not_enrolled', score: null, distance: null, flag: null };
+  }
+  const requireFaceMatch = policy?.require_face_match !== 0;
+  const rawThreshold = Number(policy?.face_match_threshold);
+  const threshold = Number.isFinite(rawThreshold) ? Math.min(0.75, Math.max(0.35, rawThreshold)) : 0.55;
+
+  const submittedDescriptor = parseFaceDescriptor(submittedDescriptorRaw);
+  const detected = faceDetectedRaw !== false && Boolean(submittedDescriptor);
+
+  if (!detected || !submittedDescriptor) {
+    return {
+      status: 'no_face',
+      score: 0,
+      distance: null,
+      flag: requireFaceMatch
+        ? {
+            type: 'no_face_detected',
+            severity: 'medium',
+            reason: 'No clear face was detected in the punch selfie to verify against the registered Face ID.',
+          }
+        : null,
+    };
+  }
+
+  const distance = euclideanFaceDistance(storedDescriptor, submittedDescriptor);
+  const score = faceDistanceToScore(distance);
+
+  if (distance <= threshold) {
+    return { status: 'matched', score, distance, flag: null };
+  }
+
+  return {
+    status: 'mismatch',
+    score,
+    distance,
+    flag: requireFaceMatch
+      ? {
+          type: 'face_mismatch',
+          severity: 'high',
+          reason: `Face ID mismatch: selfie similarity is ${score}% (distance ${distance.toFixed(2)} exceeds threshold ${threshold.toFixed(2)}). Please compare against the registered Face ID photo.`,
+        }
+      : null,
+  };
+}
+
+function cascadeDeleteUserAndEmployee(
+  companyId: string,
+  profileId: string | null,
+  employeeId: string | null
+): {
+  attendanceRecords: number;
+  flags: number;
+  requests: number;
+  devices: number;
+  notifications: number;
+} {
+  const counts = { attendanceRecords: 0, flags: 0, requests: 0, devices: 0, notifications: 0 };
+
+  if (employeeId) {
+    counts.flags += Number(
+      db.prepare('DELETE FROM attendance_flags WHERE employee_id = ?').run(employeeId).changes || 0
+    );
+    counts.flags += Number(
+      db.prepare('DELETE FROM attendance_flags WHERE attendance_id IN (SELECT id FROM attendance_records WHERE employee_id = ?)').run(employeeId).changes || 0
+    );
+    db.prepare('DELETE FROM attendance_evidence WHERE attendance_id IN (SELECT id FROM attendance_records WHERE employee_id = ?)').run(employeeId);
+    db.prepare('UPDATE correction_requests SET target_attendance_id = NULL WHERE target_attendance_id IN (SELECT id FROM attendance_records WHERE employee_id = ?)').run(employeeId);
+    db.prepare('UPDATE attendance_evidence SET device_id = NULL WHERE device_id IN (SELECT id FROM registered_devices WHERE employee_id = ?)').run(employeeId);
+    counts.requests += Number(db.prepare('DELETE FROM correction_requests WHERE employee_id = ?').run(employeeId).changes || 0);
+    counts.requests += Number(db.prepare('DELETE FROM overtime_requests WHERE employee_id = ?').run(employeeId).changes || 0);
+    counts.requests += Number(db.prepare('DELETE FROM leave_requests WHERE employee_id = ?').run(employeeId).changes || 0);
+    counts.attendanceRecords = Number(db.prepare('DELETE FROM attendance_records WHERE employee_id = ?').run(employeeId).changes || 0);
+    counts.devices = Number(db.prepare('DELETE FROM registered_devices WHERE employee_id = ?').run(employeeId).changes || 0);
+    counts.notifications = Number(db.prepare('DELETE FROM notifications WHERE employee_id = ?').run(employeeId).changes || 0);
+    db.prepare('DELETE FROM schedule_assignments WHERE employee_id = ?').run(employeeId);
+    db.prepare('UPDATE qr_tokens SET used_by_employee_id = NULL WHERE used_by_employee_id = ?').run(employeeId);
+    db.prepare('DELETE FROM employees WHERE id = ? AND company_id = ?').run(employeeId, companyId);
+  }
+
+  if (profileId) {
+    db.prepare('UPDATE registered_devices SET approved_by = NULL WHERE approved_by = ?').run(profileId);
+    db.prepare('UPDATE attendance_flags SET reviewed_by = NULL WHERE reviewed_by = ?').run(profileId);
+    db.prepare('UPDATE leave_requests SET reviewed_by = NULL WHERE reviewed_by = ?').run(profileId);
+    db.prepare('UPDATE overtime_requests SET reviewed_by = NULL WHERE reviewed_by = ?').run(profileId);
+    db.prepare('UPDATE correction_requests SET reviewed_by = NULL WHERE reviewed_by = ?').run(profileId);
+    db.prepare('UPDATE audit_logs SET actor_profile_id = NULL WHERE company_id = ? AND actor_profile_id = ?').run(companyId, profileId);
+    db.prepare('DELETE FROM profiles WHERE id = ? AND company_id = ?').run(profileId, companyId);
+  }
+
+  return counts;
+}
+
 function getAuthUserByProfileId(profileId: string): AuthUser | null {
   const row = db
     .prepare(`
@@ -372,6 +525,40 @@ async function startServer() {
     res.json(status);
   });
 
+  // System Admin manual sync between Local SQLite and Supabase Cloud
+  app.post('/api/system/sync-now', requireAuth, requireSuperAdmin, async (_req, res) => {
+    const pushResult = await pushChangesToSupabase();
+    const status = await checkSupabaseConnection();
+    if (pushResult.skipped) {
+      res.json({
+        ok: true,
+        skipped: true,
+        message: status.message,
+        storage: status,
+      });
+      return;
+    }
+    if (!pushResult.ok) {
+      res.status(502).json({
+        ok: false,
+        error: pushResult.error || 'Cloud sync failed. Your data remains safely saved in Local SQLite.',
+        storage: status,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      message: 'Synced Local SQLite and Supabase Cloud successfully.',
+      storage: status,
+    });
+  });
+
+  // Safe email diagnostic endpoint (returns status only — never API keys or recipient addresses)
+  app.get('/api/system/email-check', async (_req, res) => {
+    const status = await checkResendConfiguration();
+    res.json(status);
+  });
+
   // ---------------- MULTI-COMPANY LOOKUP, REGISTRATION & AUTH ----------------
   app.get('/api/companies/lookup', async (req, res) => {
     const code = String(req.query.code || '').trim().toUpperCase();
@@ -395,13 +582,18 @@ async function startServer() {
     res.json({ found: true, companyCode: comp.company_code, name: comp.name });
   });
 
+  const provKeyFailures = new Map<string, { count: number; windowStart: number }>();
+
+  function isProvisioningKeyConfigured(): boolean {
+    return (process.env.COMPANY_PROVISIONING_KEY || '').trim().length > 0;
+  }
+
   function isValidProvisioningKey(provided: string | undefined): boolean {
     const configured = (process.env.COMPANY_PROVISIONING_KEY || '').trim();
     if (!configured || !provided) return false;
-    const expectedBuf = Buffer.from(configured, 'utf8');
-    const providedBuf = Buffer.from(String(provided).trim(), 'utf8');
-    if (expectedBuf.length !== providedBuf.length) return false;
-    return crypto.timingSafeEqual(expectedBuf, providedBuf);
+    const expectedHash = crypto.createHash('sha256').update(configured, 'utf8').digest();
+    const providedHash = crypto.createHash('sha256').update(String(provided).trim(), 'utf8').digest();
+    return crypto.timingSafeEqual(expectedHash, providedHash);
   }
 
   app.get('/api/companies/registration-status', async (_req, res) => {
@@ -410,16 +602,44 @@ async function startServer() {
       await pullUpdatesFromSupabase(true);
       row = db.prepare('SELECT COUNT(*) as cnt FROM companies WHERE is_active = 1').get() as { cnt: number };
     }
-    const allowSelfRegistration = !row || row.cnt === 0;
+    const setupRequired = !row || row.cnt === 0;
+    const provisioningKeyRequired = isProvisioningKeyConfigured();
     res.json({
-      allowSelfRegistration,
-      setupRequired: allowSelfRegistration,
+      allowSelfRegistration: setupRequired && !provisioningKeyRequired,
+      setupRequired,
+      provisioningKeyRequired,
+      canProvisionCompany: setupRequired || provisioningKeyRequired,
     });
   });
 
   app.post('/api/companies/register', async (req, res) => {
     const suppliedProvKey = typeof req.headers['x-provisioning-key'] === 'string' ? req.headers['x-provisioning-key'] : undefined;
+    const provKeyConfigured = isProvisioningKeyConfigured();
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const nowMs = Date.now();
+    const failEntry = provKeyFailures.get(clientIp);
+    if (provKeyConfigured && failEntry && nowMs - failEntry.windowStart < 15 * 60 * 1000 && failEntry.count >= 10) {
+      res.status(429).json({ error: 'Too many invalid setup key attempts. Please wait 15 minutes and try again.' });
+      return;
+    }
+
     const hasValidProvKey = isValidProvisioningKey(suppliedProvKey);
+
+    // If COMPANY_PROVISIONING_KEY is configured, ALWAYS require it — even for the very first company.
+    if (provKeyConfigured && !hasValidProvKey) {
+      const nextCount = !failEntry || nowMs - failEntry.windowStart >= 15 * 60 * 1000 ? 1 : failEntry.count + 1;
+      provKeyFailures.set(clientIp, {
+        count: nextCount,
+        windowStart: !failEntry || nowMs - failEntry.windowStart >= 15 * 60 * 1000 ? nowMs : failEntry.windowStart,
+      });
+      res.status(403).json({
+        error: 'A valid Owner Setup Key is required to create a company workspace.',
+      });
+      return;
+    }
+    if (hasValidProvKey) {
+      provKeyFailures.delete(clientIp);
+    }
 
     // Ensure cloud state is checked before deciding whether initial setup is allowed
     if (!hasValidProvKey && isSupabaseSyncEnabled()) {
@@ -981,10 +1201,8 @@ async function startServer() {
     }
   }
 
-  function formatUtcTimeShort(isoTs: string): string {
-    const d = new Date(isoTs);
-    if (Number.isNaN(d.getTime())) return isoTs;
-    return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'UTC' }) + ' UTC';
+  function formatUtcTimeShort(isoTs: string, timeZone = 'Asia/Manila'): string {
+    return formatCompanyTimeShort(isoTs, timeZone);
   }
 
   function computePunchLateMinutes(
@@ -1012,8 +1230,8 @@ async function startServer() {
 
     if (eff.shiftType === 'flexi' || eff.isRestDay) return 0;
 
-    const d = new Date(serverTs);
-    const rawCurMin = d.getUTCHours() * 60 + d.getUTCMinutes();
+    const companyTz = getCompanyTimezone(companyId);
+    const rawCurMin = getCompanyMinutesOfDay(serverTs, companyTz);
     const curMin = eff.roundingMinutes > 1 ? Math.round(rawCurMin / eff.roundingMinutes) * eff.roundingMinutes : rawCurMin;
 
     if (punchType === 'time_in') {
@@ -1033,13 +1251,49 @@ async function startServer() {
     return 0;
   }
 
+  function recalculateStoredLateMinutes() {
+    const rows = db
+      .prepare(`
+        SELECT ar.id, ar.punch_type, ar.work_date, ar.server_timestamp, ar.late_minutes,
+               e.company_id, sa.schedule_id as assigned_schedule_id
+        FROM attendance_records ar
+        JOIN employees e ON e.id = ar.employee_id
+        LEFT JOIN schedule_assignments sa ON sa.employee_id = e.id
+        WHERE ar.punch_type IN ('time_in', 'break_end')
+      `)
+      .all() as any[];
+
+    let updated = 0;
+    const updStmt = db.prepare('UPDATE attendance_records SET late_minutes = ? WHERE id = ?');
+    for (const r of rows) {
+      const sched = r.assigned_schedule_id
+        ? db.prepare('SELECT * FROM work_schedules WHERE id = ?').get(r.assigned_schedule_id)
+        : null;
+      const computed = computePunchLateMinutes(r.company_id, sched, r.punch_type, r.work_date, r.server_timestamp);
+      // Only backfill previously-zero late_minutes so manual admin overrides stay untouched
+      if ((r.late_minutes || 0) === 0 && computed > 0) {
+        updStmt.run(computed, r.id);
+        updated += 1;
+      }
+    }
+    if (updated > 0) {
+      console.log(`[DTR] Recalculated timezone-accurate late_minutes for ${updated} attendance record(s).`);
+      scheduleSupabaseSync();
+    }
+  }
+  recalculateStoredLateMinutes();
+
   function validatePunchSequenceAndDuplicates(
-    emp: { id: string; shift_type?: string | null },
+    emp: { id: string; company_id?: string | null; shift_type?: string | null },
     punchType: string,
     effectiveMs: number
   ): { ok: true; workDate: string; serverTs: string } | { ok: false; status: number; code: string; error: string } {
+    const empCompanyId =
+      emp.company_id ||
+      ((db.prepare('SELECT company_id FROM employees WHERE id = ?').get(emp.id) as { company_id?: string } | undefined)?.company_id ?? null);
+    const companyTz = getCompanyTimezone(empCompanyId);
     const serverTs = new Date(effectiveMs).toISOString();
-    let targetWorkDate = serverTs.slice(0, 10);
+    let targetWorkDate = getCompanyDateString(effectiveMs, companyTz);
 
     // Night shift overnight support: if clocking OUT and there is no time_in today,
     // check if yesterday has an unclosed night-shift time_in.
@@ -1049,9 +1303,7 @@ async function startServer() {
         .all(emp.id, targetWorkDate) as any[];
       const hasInToday = todayRecs.some((r) => r.punch_type === 'time_in');
       if (!hasInToday) {
-        const prev = new Date(effectiveMs);
-        prev.setUTCDate(prev.getUTCDate() - 1);
-        const prevDate = prev.toISOString().slice(0, 10);
+        const prevDate = getCompanyDateString(effectiveMs - 24 * 60 * 60 * 1000, companyTz);
         const prevRecs = db
           .prepare(`SELECT punch_type FROM attendance_records WHERE employee_id = ? AND work_date = ? AND verification_status != 'rejected'`)
           .all(emp.id, prevDate) as any[];
@@ -1084,18 +1336,18 @@ async function startServer() {
           ok: false,
           status: 409,
           code: 'DUPLICATE_TIME_IN',
-          error: `Duplicate Time In blocked: You already clocked IN on ${targetWorkDate} (${formatUtcTimeShort(existingIn.server_timestamp)}). You cannot Time In twice on the same date.`,
+          error: `Duplicate Time In blocked: You already clocked IN on ${targetWorkDate} (${formatUtcTimeShort(existingIn.server_timestamp, companyTz)}). You cannot Time In twice on the same date.`,
+        };
+      }
+      if (existingOut) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'SHIFT_ALREADY_COMPLETED',
+          error: `Shift already completed on ${targetWorkDate}. Cannot record AM Time In after Final Time Out.`,
         };
       }
     } else if (punchType === 'break_start') {
-      if (!existingIn) {
-        return {
-          ok: false,
-          status: 400,
-          code: 'NOT_CLOCKED_IN',
-          error: 'Morning Time Out blocked: You must record your Morning Time In first.',
-        };
-      }
       if (existingOut) {
         return {
           ok: false,
@@ -1109,27 +1361,22 @@ async function startServer() {
           ok: false,
           status: 409,
           code: 'DUPLICATE_AM_OUT',
-          error: `Duplicate Morning Time Out blocked: You already clocked out for lunch on ${targetWorkDate} (${formatUtcTimeShort(existingBreakStart.server_timestamp)}).`,
+          error: `Duplicate Morning Time Out blocked: You already clocked out for lunch on ${targetWorkDate} (${formatUtcTimeShort(existingBreakStart.server_timestamp, companyTz)}).`,
         };
       }
-      const inMs = new Date(existingIn.server_timestamp).getTime();
-      if (!Number.isNaN(inMs) && effectiveMs < inMs) {
-        return {
-          ok: false,
-          status: 400,
-          code: 'INVALID_TIME_ORDER',
-          error: 'Morning Time Out cannot be earlier than your Morning Time In.',
-        };
+      if (existingIn) {
+        const inMs = new Date(existingIn.server_timestamp).getTime();
+        if (!Number.isNaN(inMs) && effectiveMs < inMs) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'INVALID_TIME_ORDER',
+            error: 'Morning Time Out cannot be earlier than your Morning Time In.',
+          };
+        }
       }
     } else if (punchType === 'break_end') {
-      if (!existingIn) {
-        return {
-          ok: false,
-          status: 400,
-          code: 'NOT_CLOCKED_IN',
-          error: 'Afternoon Time In blocked: You must record your Morning Time In first.',
-        };
-      }
+      // Allow PM Time In even if employee forgot AM Time In or AM Time Out (forgotten slots stay blank)
       if (existingOut) {
         return {
           ok: false,
@@ -1138,46 +1385,34 @@ async function startServer() {
           error: `Shift already completed on ${targetWorkDate}. Cannot record Afternoon Time In after Final Time Out.`,
         };
       }
-      if (!existingBreakStart) {
-        return {
-          ok: false,
-          status: 400,
-          code: 'NO_ACTIVE_BREAK',
-          error: 'Afternoon Time In blocked: Record Morning Time Out (Lunch Out) first.',
-        };
-      }
       if (existingBreakEnd) {
         return {
           ok: false,
           status: 409,
           code: 'DUPLICATE_PM_IN',
-          error: `Duplicate Afternoon Time In blocked: You already clocked back IN on ${targetWorkDate} (${formatUtcTimeShort(existingBreakEnd.server_timestamp)}).`,
+          error: `Duplicate Afternoon Time In blocked: You already clocked back IN on ${targetWorkDate} (${formatUtcTimeShort(existingBreakEnd.server_timestamp, companyTz)}).`,
         };
       }
-      const bsMs = new Date(existingBreakStart.server_timestamp).getTime();
-      if (!Number.isNaN(bsMs) && effectiveMs < bsMs) {
-        return {
-          ok: false,
-          status: 400,
-          code: 'INVALID_TIME_ORDER',
-          error: 'Afternoon Time In cannot be earlier than your Morning Time Out.',
-        };
+      const refPunch = existingBreakStart || existingIn;
+      if (refPunch) {
+        const refMs = new Date(refPunch.server_timestamp).getTime();
+        if (!Number.isNaN(refMs) && effectiveMs < refMs) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'INVALID_TIME_ORDER',
+            error: 'Afternoon Time In cannot be earlier than your previous punch.',
+          };
+        }
       }
     } else if (punchType === 'time_out') {
-      if (!existingIn) {
-        return {
-          ok: false,
-          status: 400,
-          code: 'NO_TIME_IN',
-          error: `Time Out blocked: You have not clocked IN yet on ${targetWorkDate}. Please Time In first.`,
-        };
-      }
+      // Allow PM Time Out even if employee forgot earlier punches (forgotten slots stay blank)
       if (existingOut) {
         return {
           ok: false,
           status: 409,
           code: 'DUPLICATE_TIME_OUT',
-          error: `Duplicate Time Out blocked: You already clocked OUT on ${targetWorkDate} (${formatUtcTimeShort(existingOut.server_timestamp)}). Your shift for this date is already complete.`,
+          error: `Duplicate Time Out blocked: You already clocked OUT on ${targetWorkDate} (${formatUtcTimeShort(existingOut.server_timestamp, companyTz)}). Your shift for this date is already complete.`,
         };
       }
       const lastMs = lastPunch ? new Date(lastPunch.server_timestamp).getTime() : NaN;
@@ -1186,7 +1421,7 @@ async function startServer() {
           ok: false,
           status: 400,
           code: 'INVALID_TIME_ORDER',
-          error: `Time Out cannot be earlier than your previous punch (${formatUtcTimeShort(lastPunch.server_timestamp)}).`,
+          error: `Time Out cannot be earlier than your previous punch (${formatUtcTimeShort(lastPunch.server_timestamp, companyTz)}).`,
         };
       }
     }
@@ -1318,6 +1553,8 @@ async function startServer() {
       framePoseUrl,
       livenessMotionScore,
       scanCapturedAtMs,
+      faceDescriptor,
+      faceDetected,
     } = req.body || {};
 
     if (!['time_in', 'time_out', 'break_start', 'break_end'].includes(punchType)) {
@@ -1467,6 +1704,12 @@ async function startServer() {
       });
     }
 
+    // 7. Server-side Face ID matching (never trusts client boolean match claims)
+    const faceResult = verifyEmployeeFace(policy, emp, faceDescriptor, faceDetected);
+    if (faceResult.flag) {
+      flagsToCreate.push(faceResult.flag);
+    }
+
     // Atomically re-verify duplicate/QR state and persist attendance + evidence + flags
     const attId = `att-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const serverTs = seqCheck.serverTs;
@@ -1478,6 +1721,8 @@ async function startServer() {
     const lateMinutes = computePunchLateMinutes(user.companyId, assignedSched, punchType, workDate, serverTs);
 
     const verificationStatus = flagsToCreate.length > 0 ? 'flagged' : 'verified';
+    const safeNeutralUrl = isSafeEvidenceImage(frameNeutralUrl, emp.profile_photo_url);
+    const safePoseUrl = isSafeEvidenceImage(framePoseUrl, emp.profile_photo_url);
 
     const txResult = runInTransaction(() => {
       const recheck = validatePunchSequenceAndDuplicates(emp, punchType, effectiveMs);
@@ -1502,20 +1747,24 @@ async function startServer() {
       db.prepare(`
         INSERT INTO attendance_evidence (
           id, attendance_id, device_id, qr_nonce, pose_prompt, frame_neutral_url, frame_pose_url,
-          liveness_motion_score, latitude, longitude, geofence_distance_meters
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          liveness_motion_score, latitude, longitude, geofence_distance_meters,
+          face_match_status, face_match_score, face_distance
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         `ev-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
         attId,
         deviceId,
         qrCheck.nonce ?? null,
         String(posePrompt || 'Look at camera'),
-        frameNeutralUrl || emp.profile_photo_url,
-        framePoseUrl || emp.profile_photo_url,
+        safeNeutralUrl,
+        safePoseUrl,
         motionScore,
         typeof latitude === 'number' ? latitude : null,
         typeof longitude === 'number' ? longitude : null,
-        distanceMeters
+        distanceMeters,
+        faceResult.status,
+        faceResult.score,
+        faceResult.distance
       );
 
       for (const fl of flagsToCreate) {
@@ -1533,14 +1782,18 @@ async function startServer() {
       return;
     }
 
+    scheduleSupabaseSync();
+
     const createdRecord = db
       .prepare(`
         SELECT ar.*, e.first_name || ' ' || e.last_name as employee_name, e.employee_number, e.profile_photo_url,
-               b.name as branch_name, k.name as kiosk_name
+               b.name as branch_name, k.name as kiosk_name,
+               ae.face_match_status, ae.face_match_score, ae.face_distance
         FROM attendance_records ar
         JOIN employees e ON e.id = ar.employee_id
         JOIN branches b ON b.id = ar.branch_id
         LEFT JOIN kiosks k ON k.id = ar.kiosk_id
+        LEFT JOIN attendance_evidence ae ON ae.attendance_id = ar.id
         WHERE ar.id = ?
       `)
       .get(attId);
@@ -1551,6 +1804,11 @@ async function startServer() {
       record: createdRecord,
       flagged: flagsToCreate.length > 0,
       flags: flagsToCreate,
+      faceMatch: {
+        status: faceResult.status,
+        score: faceResult.score,
+        distance: faceResult.distance,
+      },
     });
   });
 
@@ -1593,7 +1851,19 @@ async function startServer() {
 
   // Kiosk PIN Punch (supports online and offline PIN sync!)
   app.post('/api/kiosk/pin-punch', (req, res) => {
-    const { employeeNumber, pin, kioskId, punchType, posePrompt, frameNeutralUrl, framePoseUrl, livenessMotionScore, offlineCapturedAt } = req.body || {};
+    const {
+      employeeNumber,
+      pin,
+      kioskId,
+      punchType,
+      posePrompt,
+      frameNeutralUrl,
+      framePoseUrl,
+      livenessMotionScore,
+      offlineCapturedAt,
+      faceDescriptor,
+      faceDetected,
+    } = req.body || {};
     if (!employeeNumber || !pin || !kioskId || !punchType) {
       res.status(400).json({ error: 'Employee number, PIN, kioskId, and punchType are required' });
       return;
@@ -1634,9 +1904,17 @@ async function startServer() {
       effectiveMs = parsedMs;
     }
 
+    const policy = db.prepare('SELECT * FROM payroll_policies WHERE company_id = ? LIMIT 1').get(kiosk.company_id) as any;
+    const faceResult = verifyEmployeeFace(policy, emp, faceDescriptor, faceDetected);
+    const flagsToCreate: { type: string; severity: 'low' | 'medium' | 'high'; reason: string }[] = [];
+    if (faceResult.flag) {
+      flagsToCreate.push(faceResult.flag);
+    }
+
     const attId = `att-pin-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const motionScore = typeof livenessMotionScore === 'number' ? livenessMotionScore : 4.2;
-    const verificationStatus = isOfflineSync ? 'flagged' : 'verified';
+    const safeNeutralUrl = isSafeEvidenceImage(frameNeutralUrl, emp.profile_photo_url);
+    const safePoseUrl = isSafeEvidenceImage(framePoseUrl, emp.profile_photo_url);
     const assignedSched = emp.assigned_schedule_id
       ? db.prepare('SELECT * FROM work_schedules WHERE id = ?').get(emp.assigned_schedule_id)
       : null;
@@ -1650,6 +1928,16 @@ async function startServer() {
       const { workDate, serverTs } = seqCheck;
       const lateMinutes = computePunchLateMinutes(kiosk.company_id, assignedSched, punchType, workDate, serverTs);
 
+      if (isOfflineSync) {
+        flagsToCreate.push({
+          type: 'offline_sync_review',
+          severity: 'low',
+          reason: `Offline PIN punch captured at ${serverTs} and synced upon reconnect.`,
+        });
+      }
+
+      const verificationStatus = flagsToCreate.length > 0 ? 'flagged' : 'verified';
+
       db.prepare(`
         INSERT INTO attendance_records (
           id, employee_id, branch_id, kiosk_id, work_date, punch_type, punch_method,
@@ -1662,18 +1950,26 @@ async function startServer() {
 
       db.prepare(`
         INSERT INTO attendance_evidence (
-          id, attendance_id, pose_prompt, frame_neutral_url, frame_pose_url, liveness_motion_score
-        ) VALUES (?, ?, ?, ?, ?, ?)
+          id, attendance_id, pose_prompt, frame_neutral_url, frame_pose_url, liveness_motion_score,
+          face_match_status, face_match_score, face_distance
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        `ev-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`, attId, String(posePrompt || 'PIN Kiosk Selfie'),
-        frameNeutralUrl || emp.profile_photo_url, framePoseUrl || emp.profile_photo_url, motionScore
+        `ev-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        attId,
+        String(posePrompt || 'PIN Kiosk Selfie'),
+        safeNeutralUrl,
+        safePoseUrl,
+        motionScore,
+        faceResult.status,
+        faceResult.score,
+        faceResult.distance
       );
 
-      if (isOfflineSync) {
+      for (const fl of flagsToCreate) {
         db.prepare(`
           INSERT INTO attendance_flags (id, attendance_id, employee_id, flag_type, severity, reason)
-          VALUES (?, ?, ?, 'offline_sync_review', 'low', ?)
-        `).run(`flg-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`, attId, emp.id, `Offline PIN punch captured at ${serverTs} and synced upon reconnect.`);
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(`flg-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`, attId, emp.id, fl.type, fl.severity, fl.reason);
       }
 
       return { ok: true as const };
@@ -1684,20 +1980,33 @@ async function startServer() {
       return;
     }
 
+    scheduleSupabaseSync();
+
     const record = db
       .prepare(`
         SELECT ar.*, e.first_name || ' ' || e.last_name as employee_name, e.employee_number, e.profile_photo_url,
-               b.name as branch_name, k.name as kiosk_name
+               b.name as branch_name, k.name as kiosk_name,
+               ae.face_match_status, ae.face_match_score, ae.face_distance
         FROM attendance_records ar
         JOIN employees e ON e.id = ar.employee_id
         JOIN branches b ON b.id = ar.branch_id
         LEFT JOIN kiosks k ON k.id = ar.kiosk_id
+        LEFT JOIN attendance_evidence ae ON ae.attendance_id = ar.id
         WHERE ar.id = ?
       `)
       .get(attId);
 
     broadcastEvent('attendance:punch', record, kiosk.company_id);
-    res.status(201).json({ record });
+    res.status(201).json({
+      record,
+      flagged: flagsToCreate.length > 0,
+      flags: flagsToCreate,
+      faceMatch: {
+        status: faceResult.status,
+        score: faceResult.score,
+        distance: faceResult.distance,
+      },
+    });
   });
 
   app.post('/api/attendance/:id/undo', requireAuth, (req: AuthedRequest, res) => {
@@ -1756,7 +2065,8 @@ async function startServer() {
       return;
     }
 
-    const today = new Date().toISOString().slice(0, 10);
+    const companyTz = getCompanyTimezone(req.authUser!.companyId);
+    const today = getCompanyDateString(Date.now(), companyTz);
     const allSchedules = db.prepare('SELECT * FROM work_schedules WHERE company_id = ?').all(req.authUser!.companyId) as any[];
     const assignedSched = employee?.assigned_schedule_id
       ? allSchedules.find((s) => s.id === employee.assigned_schedule_id)
@@ -1765,7 +2075,8 @@ async function startServer() {
 
     const todayPunches = db
       .prepare(`
-        SELECT ar.*, ae.frame_pose_url, ae.liveness_motion_score, ae.geofence_distance_meters
+        SELECT ar.*, ae.frame_pose_url, ae.liveness_motion_score, ae.geofence_distance_meters,
+               ae.face_match_status, ae.face_match_score, ae.face_distance
         FROM attendance_records ar
         LEFT JOIN attendance_evidence ae ON ae.attendance_id = ar.id
         WHERE ar.employee_id = ? AND ar.work_date = ?
@@ -1775,7 +2086,8 @@ async function startServer() {
 
     const recentPunches = db
       .prepare(`
-        SELECT ar.*, b.name as branch_name, k.name as kiosk_name, ae.frame_pose_url
+        SELECT ar.*, b.name as branch_name, k.name as kiosk_name, ae.frame_pose_url,
+               ae.face_match_status, ae.face_match_score
         FROM attendance_records ar
         JOIN branches b ON b.id = ar.branch_id
         LEFT JOIN kiosks k ON k.id = ar.kiosk_id
@@ -1793,7 +2105,68 @@ async function startServer() {
       .prepare('SELECT * FROM notifications WHERE employee_id = ? ORDER BY created_at DESC LIMIT 20')
       .all(empId);
 
-    res.json({ employee, effectiveSchedule, todayPunches, recentPunches, devices, notifications });
+    const safeEmployee = { ...employee };
+    safeEmployee.face_enrolled = Boolean(employee.face_descriptor);
+    delete safeEmployee.face_descriptor;
+    delete safeEmployee.pin_hash;
+
+    res.json({ employee: safeEmployee, effectiveSchedule, companyTimezone: companyTz, todayPunches, recentPunches, devices, notifications });
+  });
+
+  app.post('/api/employee/me/face-enroll', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    let empId = actor.employeeId;
+    if (!empId) {
+      empId = ensureEmployeeRecordForProfile(actor.id, actor.companyId)?.id || null;
+    }
+    if (!empId) {
+      res.status(400).json({ error: 'No employee profile is linked to this account yet.' });
+      return;
+    }
+    const { descriptor, photoUrl } = req.body || {};
+    const parsedDescriptor = parseFaceDescriptor(descriptor);
+    if (!parsedDescriptor) {
+      res.status(400).json({ error: 'A valid 128-point Face ID scan is required. Please try scanning again.' });
+      return;
+    }
+    const safePhoto = photoUrl !== undefined && photoUrl !== null ? isSafeImageDataUrl(photoUrl) : null;
+    if (photoUrl && !safePhoto) {
+      res.status(400).json({ error: 'Invalid reference photo format. Use a JPEG, PNG, or WebP selfie under 500 KB.' });
+      return;
+    }
+    const emp = db.prepare('SELECT id, face_photo_url FROM employees WHERE id = ? AND company_id = ?').get(empId, actor.companyId) as any;
+    if (!emp) {
+      res.status(404).json({ error: 'Employee profile not found' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const nextPhoto = safePhoto || emp.face_photo_url || null;
+    db.prepare(`
+      UPDATE employees
+      SET face_descriptor = ?, face_photo_url = ?, face_enrolled_at = ?,
+          profile_photo_url = COALESCE(?, profile_photo_url)
+      WHERE id = ? AND company_id = ?
+    `).run(JSON.stringify(parsedDescriptor), nextPhoto, nowIso, safePhoto, empId, actor.companyId);
+
+    if (safePhoto) {
+      db.prepare('UPDATE profiles SET avatar_url = ?, updated_at = datetime(\'now\') WHERE id = ? AND company_id = ?').run(
+        safePhoto,
+        actor.id,
+        actor.companyId
+      );
+    }
+
+    recordAudit(actor, 'FACE_ID_ENROLLED', 'employee', empId, null, {
+      face_enrolled_at: nowIso,
+      has_photo: Boolean(nextPhoto),
+    });
+    scheduleSupabaseSync();
+    res.json({
+      ok: true,
+      face_enrolled: true,
+      face_enrolled_at: nowIso,
+      face_photo_url: nextPhoto,
+    });
   });
 
   app.post('/api/devices/register', requireAuth, (req: AuthedRequest, res) => {
@@ -1832,7 +2205,8 @@ async function startServer() {
   app.get('/api/hr/dashboard', requireAuth, requireAdminStaff, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const branchId = actor.role === 'manager' ? String(actor.branchId) : String(req.query.branchId || 'all');
-    const today = new Date().toISOString().slice(0, 10);
+    const companyTz = getCompanyTimezone(actor.companyId);
+    const today = getCompanyDateString(Date.now(), companyTz);
 
     let empWhere = `WHERE company_id = ? AND employment_status != 'resigned'`;
     const empParams: any[] = [actor.companyId];
@@ -1844,7 +2218,8 @@ async function startServer() {
     const todayRecs = db
       .prepare(`
         SELECT ar.*, e.first_name || ' ' || e.last_name as employee_name, e.employee_number, e.profile_photo_url,
-               b.name as branch_name, k.name as kiosk_name, ae.device_id, ae.frame_pose_url, rd.device_label
+               b.name as branch_name, k.name as kiosk_name, ae.device_id, ae.frame_pose_url,
+               ae.face_match_status, ae.face_match_score, rd.device_label
         FROM attendance_records ar
         JOIN employees e ON e.id = ar.employee_id
         JOIN branches b ON b.id = ar.branch_id
@@ -1928,8 +2303,9 @@ async function startServer() {
     const rows = db
       .prepare(`
         SELECT af.*, e.first_name || ' ' || e.last_name as employee_name, e.employee_number, e.position_title,
-               e.profile_photo_url, b.name as branch_name, ar.punch_type, ar.server_timestamp,
+               e.profile_photo_url, e.face_photo_url, b.name as branch_name, ar.punch_type, ar.server_timestamp, ar.late_minutes,
                ae.pose_prompt, ae.frame_neutral_url, ae.frame_pose_url, ae.liveness_motion_score, ae.geofence_distance_meters,
+               ae.face_match_status, ae.face_match_score, ae.face_distance,
                rd.device_label
         FROM attendance_flags af
         JOIN employees e ON e.id = af.employee_id
@@ -1946,17 +2322,19 @@ async function startServer() {
 
   app.post('/api/hr/flags/:id/review', requireAuth, requireAdminStaff, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    const { decision, notes } = req.body || {};
+    const { decision, notes, markLate, lateMinutes } = req.body || {};
     if (!['verified', 'rejected'].includes(decision)) {
       res.status(400).json({ error: 'Decision must be verified or rejected' });
       return;
     }
     const flag = db
       .prepare(`
-        SELECT af.*, ar.branch_id, e.company_id
+        SELECT af.*, ar.branch_id, ar.punch_type, ar.work_date, ar.server_timestamp, ar.late_minutes,
+               e.company_id, sa.schedule_id as assigned_schedule_id
         FROM attendance_flags af
         JOIN attendance_records ar ON ar.id = af.attendance_id
         JOIN employees e ON e.id = af.employee_id
+        LEFT JOIN schedule_assignments sa ON sa.employee_id = e.id
         WHERE af.id = ? AND e.company_id = ?
       `)
       .get(req.params.id, actor.companyId) as any;
@@ -1969,11 +2347,33 @@ async function startServer() {
       return;
     }
     const now = new Date().toISOString();
+    let nextLateMinutes = Number(flag.late_minutes || 0);
+    if (typeof markLate === 'boolean') {
+      if (markLate) {
+        if (typeof lateMinutes === 'number' && Number.isFinite(lateMinutes) && lateMinutes >= 0) {
+          nextLateMinutes = Math.round(lateMinutes);
+        } else {
+          const sched = flag.assigned_schedule_id
+            ? db.prepare('SELECT * FROM work_schedules WHERE id = ?').get(flag.assigned_schedule_id)
+            : null;
+          const computed = computePunchLateMinutes(actor.companyId, sched, flag.punch_type, flag.work_date, flag.server_timestamp);
+          nextLateMinutes = computed > 0 ? computed : Math.max(1, nextLateMinutes);
+        }
+      } else {
+        nextLateMinutes = 0;
+      }
+    }
+
     db.prepare('UPDATE attendance_flags SET status = ?, reviewed_by = ?, reviewed_at = ?, review_notes = ? WHERE id = ?').run(
       decision, actor.id, now, notes || null, flag.id
     );
-    db.prepare('UPDATE attendance_records SET verification_status = ? WHERE id = ?').run(decision, flag.attendance_id);
+    db.prepare('UPDATE attendance_records SET verification_status = ?, late_minutes = ? WHERE id = ?').run(
+      decision,
+      nextLateMinutes,
+      flag.attendance_id
+    );
 
+    const lateNote = typeof markLate === 'boolean' ? (nextLateMinutes > 0 ? ` · Marked Late (+${nextLateMinutes}m)` : ' · Marked On time') : '';
     db.prepare(`
       INSERT INTO notifications (id, employee_id, title, message, category)
       VALUES (?, ?, ?, ?, 'security')
@@ -1981,12 +2381,72 @@ async function startServer() {
       `notif-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
       flag.employee_id,
       `Attendance Punch ${decision === 'verified' ? 'Verified' : 'Rejected'}`,
-      `Reviewer note: ${notes || flag.reason}`,
+      `Reviewer note: ${notes || flag.reason}${lateNote}`,
     );
 
-    recordAudit(actor, `FLAG_${decision.toUpperCase()}`, 'attendance_flag', flag.id, { status: flag.status }, { status: decision, notes });
-    broadcastEvent('flag:reviewed', { flagId: flag.id, decision }, actor.companyId);
-    res.json({ ok: true });
+    recordAudit(
+      actor,
+      `FLAG_${decision.toUpperCase()}`,
+      'attendance_flag',
+      flag.id,
+      { status: flag.status, late_minutes: flag.late_minutes },
+      { status: decision, notes, late_minutes: nextLateMinutes }
+    );
+    scheduleSupabaseSync();
+    broadcastEvent('flag:reviewed', { flagId: flag.id, decision, lateMinutes: nextLateMinutes }, actor.companyId);
+    res.json({ ok: true, lateMinutes: nextLateMinutes });
+  });
+
+  app.post('/api/hr/attendance/:id/status', requireAuth, requireAdminStaff, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const { isLate, lateMinutes } = req.body || {};
+    if (typeof isLate !== 'boolean') {
+      res.status(400).json({ error: 'isLate boolean is required' });
+      return;
+    }
+    const rec = db
+      .prepare(`
+        SELECT ar.*, e.company_id, sa.schedule_id as assigned_schedule_id
+        FROM attendance_records ar
+        JOIN employees e ON e.id = ar.employee_id
+        LEFT JOIN schedule_assignments sa ON sa.employee_id = e.id
+        WHERE ar.id = ? AND e.company_id = ?
+      `)
+      .get(req.params.id, actor.companyId) as any;
+    if (!rec) {
+      res.status(404).json({ error: 'Attendance record not found' });
+      return;
+    }
+    if (actor.role === 'manager' && rec.branch_id !== actor.branchId) {
+      res.status(403).json({ error: 'Managers can only update attendance within their assigned branch' });
+      return;
+    }
+
+    let nextLateMinutes = 0;
+    if (isLate) {
+      if (typeof lateMinutes === 'number' && Number.isFinite(lateMinutes) && lateMinutes > 0) {
+        nextLateMinutes = Math.round(lateMinutes);
+      } else {
+        const sched = rec.assigned_schedule_id
+          ? db.prepare('SELECT * FROM work_schedules WHERE id = ?').get(rec.assigned_schedule_id)
+          : null;
+        const computed = computePunchLateMinutes(actor.companyId, sched, rec.punch_type, rec.work_date, rec.server_timestamp);
+        nextLateMinutes = computed > 0 ? computed : Math.max(1, Number(rec.late_minutes || 0));
+      }
+    }
+
+    db.prepare('UPDATE attendance_records SET late_minutes = ? WHERE id = ?').run(nextLateMinutes, rec.id);
+    recordAudit(
+      actor,
+      isLate ? 'ATTENDANCE_MARKED_LATE' : 'ATTENDANCE_MARKED_ON_TIME',
+      'attendance_record',
+      rec.id,
+      { late_minutes: rec.late_minutes },
+      { late_minutes: nextLateMinutes }
+    );
+    scheduleSupabaseSync();
+    broadcastEvent('flag:reviewed', { attendanceId: rec.id, lateMinutes: nextLateMinutes }, actor.companyId);
+    res.json({ ok: true, lateMinutes: nextLateMinutes });
   });
 
   // ---------------- DEVICES ----------------
@@ -2385,6 +2845,8 @@ async function startServer() {
       pin,
       allowFieldException,
       createEmployeeProfile,
+      faceDescriptor,
+      facePhotoUrl,
     } = req.body || {};
 
     const validRoles: UserRole[] = ['employee', 'manager', 'hr_admin', 'super_admin'];
@@ -2462,7 +2924,18 @@ async function startServer() {
 
     const pid = `prof-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     const eid = shouldCreateEmp ? `emp-${Date.now()}-${crypto.randomBytes(2).toString('hex')}` : null;
-    const avatar = createUserAvatarSvg(trimmedName, targetRole);
+    const parsedFaceDescriptor = faceDescriptor !== undefined && faceDescriptor !== null ? parseFaceDescriptor(faceDescriptor) : null;
+    if (faceDescriptor && !parsedFaceDescriptor) {
+      res.status(400).json({ error: 'Invalid Face ID scan data. Please re-scan the employee face.' });
+      return;
+    }
+    const safeFacePhoto = facePhotoUrl !== undefined && facePhotoUrl !== null ? isSafeImageDataUrl(facePhotoUrl) : null;
+    if (facePhotoUrl && !safeFacePhoto) {
+      res.status(400).json({ error: 'Invalid Face ID photo format. Use a JPEG, PNG, or WebP photo under 500 KB.' });
+      return;
+    }
+    const enrolledAtIso = parsedFaceDescriptor ? new Date().toISOString() : null;
+    const avatar = safeFacePhoto || createUserAvatarSvg(trimmedName, targetRole);
     const nameParts = trimmedName.split(/\s+/);
     const firstName = nameParts[0] || trimmedName;
     const lastName = nameParts.slice(1).join(' ') || '-';
@@ -2477,8 +2950,12 @@ async function startServer() {
 
       if (eid) {
         db.prepare(`
-          INSERT INTO employees (id, company_id, profile_id, employee_number, first_name, last_name, email, position_title, department_id, branch_id, pin_hash, profile_photo_url, allow_field_exception, hired_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO employees (
+            id, company_id, profile_id, employee_number, first_name, last_name, email, position_title,
+            department_id, branch_id, pin_hash, profile_photo_url, face_descriptor, face_photo_url,
+            face_enrolled_at, allow_field_exception, hired_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           eid,
           actor.companyId,
@@ -2492,6 +2969,9 @@ async function startServer() {
           String(branchId),
           hashPin(initialPin),
           avatar,
+          parsedFaceDescriptor ? JSON.stringify(parsedFaceDescriptor) : null,
+          safeFacePhoto,
+          enrolledAtIso,
           allowFieldException ? 1 : 0,
           new Date().toISOString().slice(0, 10)
         );
@@ -2520,8 +3000,10 @@ async function startServer() {
       role: targetRole,
       branchId: branchId || null,
       employeeId: eid,
+      faceEnrolled: Boolean(parsedFaceDescriptor),
     });
-    res.status(201).json({ id: pid, employeeId: eid });
+    scheduleSupabaseSync();
+    res.status(201).json({ id: pid, employeeId: eid, face_enrolled: Boolean(parsedFaceDescriptor) });
   });
 
   app.patch('/api/users/:id', requireAuth, requireHrOrAdmin, (req: AuthedRequest, res) => {
@@ -2725,7 +3207,66 @@ async function startServer() {
       isActive: nextActive,
       passwordReset: Boolean(newPassword),
     });
+    scheduleSupabaseSync();
     res.json({ ok: true, employeeId: linkedEmp?.id || null });
+  });
+
+  app.delete('/api/users/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const target = db
+      .prepare('SELECT id, company_id, email, full_name, role, is_active FROM profiles WHERE id = ? AND company_id = ?')
+      .get(req.params.id, actor.companyId) as any;
+    if (!target) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    if (target.id === actor.id) {
+      res.status(400).json({ error: 'You cannot delete your own currently signed-in account.' });
+      return;
+    }
+    if (target.role === 'super_admin' && target.is_active) {
+      const activeAdmins = (
+        db
+          .prepare(`SELECT COUNT(*) as c FROM profiles WHERE company_id = ? AND role = 'super_admin' AND is_active = 1`)
+          .get(actor.companyId) as { c: number }
+      ).c;
+      if (activeAdmins <= 1) {
+        res.status(400).json({ error: 'Cannot delete the last active System Admin account.' });
+        return;
+      }
+    }
+
+    const linkedEmp = db
+      .prepare('SELECT id, employee_number, first_name, last_name FROM employees WHERE profile_id = ? AND company_id = ?')
+      .get(target.id, actor.companyId) as any;
+
+    let deletedCounts = { attendanceRecords: 0, flags: 0, requests: 0, devices: 0, notifications: 0 };
+    try {
+      deletedCounts = runInTransaction(() =>
+        cascadeDeleteUserAndEmployee(actor.companyId, target.id, linkedEmp?.id || null)
+      );
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to delete user and related records' });
+      return;
+    }
+
+    recordAudit(
+      actor,
+      'DELETE_USER',
+      'profile',
+      target.id,
+      {
+        email: target.email,
+        full_name: target.full_name,
+        role: target.role,
+        employee_id: linkedEmp?.id || null,
+        employee_number: linkedEmp?.employee_number || null,
+      },
+      { deleted: true, relatedRecordsRemoved: deletedCounts }
+    );
+    scheduleSupabaseSync();
+    broadcastEvent('user:deleted', { userId: target.id, employeeId: linkedEmp?.id || null }, actor.companyId);
+    res.json({ ok: true, deletedEmployeeId: linkedEmp?.id || null, deletedCounts });
   });
 
   // ---------------- ORGANIZATION CRUD ----------------
@@ -2750,7 +3291,12 @@ async function startServer() {
     const managerBranch = actor.role === 'manager' ? actor.branchId : null;
     const employees = db
       .prepare(`
-        SELECT e.*, p.role, d.name as department_name, b.name as branch_name, ws.id as schedule_id, ws.name as schedule_name
+        SELECT e.id, e.company_id, e.profile_id, e.employee_number, e.first_name, e.last_name, e.email,
+               e.position_title, e.department_id, e.branch_id, e.profile_photo_url, e.allow_field_exception,
+               e.employment_status, e.leave_balance_days, e.hired_at,
+               CASE WHEN e.face_descriptor IS NOT NULL THEN 1 ELSE 0 END as face_enrolled,
+               e.face_enrolled_at, e.face_photo_url,
+               p.role, d.name as department_name, b.name as branch_name, ws.id as schedule_id, ws.name as schedule_name
         FROM employees e
         LEFT JOIN profiles p ON p.id = e.profile_id
         JOIN departments d ON d.id = e.department_id
@@ -2766,7 +3312,22 @@ async function startServer() {
 
   app.post('/api/employees', requireAuth, requireHrOrAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    const { employeeNumber, firstName, lastName, email, positionTitle, role, departmentId, branchId, scheduleId, pin, password, allowFieldException } = req.body || {};
+    const {
+      employeeNumber,
+      firstName,
+      lastName,
+      email,
+      positionTitle,
+      role,
+      departmentId,
+      branchId,
+      scheduleId,
+      pin,
+      password,
+      allowFieldException,
+      faceDescriptor,
+      facePhotoUrl,
+    } = req.body || {};
     if (!employeeNumber || !firstName || !lastName || !email || !departmentId || !branchId) {
       res.status(400).json({ error: 'Employee number, name, email, department, and branch are required' });
       return;
@@ -2791,6 +3352,16 @@ async function startServer() {
       res.status(400).json({ error: 'Kiosk PIN must be 4 to 6 digits only' });
       return;
     }
+    const parsedFaceDescriptor = faceDescriptor !== undefined && faceDescriptor !== null ? parseFaceDescriptor(faceDescriptor) : null;
+    if (faceDescriptor && !parsedFaceDescriptor) {
+      res.status(400).json({ error: 'Invalid Face ID scan data. Please re-scan the employee face.' });
+      return;
+    }
+    const safeFacePhoto = facePhotoUrl !== undefined && facePhotoUrl !== null ? isSafeImageDataUrl(facePhotoUrl) : null;
+    if (facePhotoUrl && !safeFacePhoto) {
+      res.status(400).json({ error: 'Invalid Face ID photo format. Use a JPEG, PNG, or WebP photo under 500 KB.' });
+      return;
+    }
     if (!db.prepare('SELECT id FROM branches WHERE id = ? AND company_id = ?').get(String(branchId), actor.companyId)) {
       res.status(400).json({ error: 'Selected branch does not belong to your company' });
       return;
@@ -2812,7 +3383,8 @@ async function startServer() {
     const eid = `emp-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     const initialPin = cleanPin || String(crypto.randomInt(1000, 9999));
     const fullName = `${firstName} ${lastName}`;
-    const avatar = createUserAvatarSvg(fullName, targetRole);
+    const avatar = safeFacePhoto || createUserAvatarSvg(fullName, targetRole);
+    const enrolledAtIso = parsedFaceDescriptor ? new Date().toISOString() : null;
 
     try {
       db.exec('BEGIN IMMEDIATE');
@@ -2820,11 +3392,20 @@ async function startServer() {
         pid, actor.companyId, cleanEmail, hashPassword(String(password)), fullName, targetRole, branchId, avatar
       );
       db.prepare(`
-        INSERT INTO employees (id, company_id, profile_id, employee_number, first_name, last_name, email, position_title, department_id, branch_id, pin_hash, profile_photo_url, allow_field_exception, hired_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO employees (
+          id, company_id, profile_id, employee_number, first_name, last_name, email, position_title,
+          department_id, branch_id, pin_hash, profile_photo_url, face_descriptor, face_photo_url,
+          face_enrolled_at, allow_field_exception, hired_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         eid, actor.companyId, pid, cleanEmpNum, firstName, lastName, cleanEmail, positionTitle || 'Staff',
-        departmentId, branchId, hashPin(initialPin), avatar, allowFieldException ? 1 : 0, new Date().toISOString().slice(0, 10)
+        departmentId, branchId, hashPin(initialPin), avatar,
+        parsedFaceDescriptor ? JSON.stringify(parsedFaceDescriptor) : null,
+        safeFacePhoto,
+        enrolledAtIso,
+        allowFieldException ? 1 : 0,
+        new Date().toISOString().slice(0, 10)
       );
       if (scheduleId) {
         db.prepare('INSERT INTO schedule_assignments (id, employee_id, schedule_id, effective_from) VALUES (?, ?, ?, ?)').run(
@@ -2841,8 +3422,79 @@ async function startServer() {
       res.status(400).json({ error: err?.message || 'Failed to create employee' });
       return;
     }
-    recordAudit(actor, 'CREATE_EMPLOYEE', 'employee', eid, null, { employeeNumber: cleanEmpNum, firstName, lastName, branchId, role: targetRole });
-    res.status(201).json({ id: eid });
+    recordAudit(actor, 'CREATE_EMPLOYEE', 'employee', eid, null, {
+      employeeNumber: cleanEmpNum,
+      firstName,
+      lastName,
+      branchId,
+      role: targetRole,
+      faceEnrolled: Boolean(parsedFaceDescriptor),
+    });
+    scheduleSupabaseSync();
+    res.status(201).json({ id: eid, profileId: pid, face_enrolled: Boolean(parsedFaceDescriptor) });
+  });
+
+  app.delete('/api/employees/:id', requireAuth, requireHrOrAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const emp = db
+      .prepare(`
+        SELECT e.id, e.company_id, e.profile_id, e.employee_number, e.first_name, e.last_name, e.email,
+               p.role, p.is_active
+        FROM employees e
+        LEFT JOIN profiles p ON p.id = e.profile_id
+        WHERE e.id = ? AND e.company_id = ?
+      `)
+      .get(req.params.id, actor.companyId) as any;
+    if (!emp) {
+      res.status(404).json({ error: 'Employee not found' });
+      return;
+    }
+    if (emp.profile_id && emp.profile_id === actor.id) {
+      res.status(400).json({ error: 'You cannot delete your own currently signed-in account.' });
+      return;
+    }
+    if (actor.role !== 'super_admin' && ['super_admin', 'hr_admin'].includes(String(emp.role || ''))) {
+      res.status(403).json({ error: 'Only a System Admin can delete HR or System Admin accounts.' });
+      return;
+    }
+    if (emp.role === 'super_admin' && emp.is_active) {
+      const activeAdmins = (
+        db
+          .prepare(`SELECT COUNT(*) as c FROM profiles WHERE company_id = ? AND role = 'super_admin' AND is_active = 1`)
+          .get(actor.companyId) as { c: number }
+      ).c;
+      if (activeAdmins <= 1) {
+        res.status(400).json({ error: 'Cannot delete the last active System Admin account.' });
+        return;
+      }
+    }
+
+    let deletedCounts = { attendanceRecords: 0, flags: 0, requests: 0, devices: 0, notifications: 0 };
+    try {
+      deletedCounts = runInTransaction(() =>
+        cascadeDeleteUserAndEmployee(actor.companyId, emp.profile_id || null, emp.id)
+      );
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to delete employee and related records' });
+      return;
+    }
+
+    recordAudit(
+      actor,
+      'DELETE_EMPLOYEE',
+      'employee',
+      emp.id,
+      {
+        employee_number: emp.employee_number,
+        name: `${emp.first_name} ${emp.last_name}`,
+        email: emp.email,
+        profile_id: emp.profile_id || null,
+      },
+      { deleted: true, relatedRecordsRemoved: deletedCounts }
+    );
+    scheduleSupabaseSync();
+    broadcastEvent('user:deleted', { userId: emp.profile_id || null, employeeId: emp.id }, actor.companyId);
+    res.json({ ok: true, deletedProfileId: emp.profile_id || null, deletedCounts });
   });
 
   app.patch('/api/employees/:id', requireAuth, requireHrOrAdmin, (req: AuthedRequest, res) => {
@@ -2994,7 +3646,10 @@ async function startServer() {
         `sa-${emp.id}-${Date.now()}`, emp.id, scheduleId, new Date().toISOString().slice(0, 10)
       );
     }
-    recordAudit(actor, 'UPDATE_EMPLOYEE', 'employee', emp.id, emp, {
+    const safeBeforeEmp = { ...emp };
+    delete safeBeforeEmp.pin_hash;
+    delete safeBeforeEmp.face_descriptor;
+    recordAudit(actor, 'UPDATE_EMPLOYEE', 'employee', emp.id, safeBeforeEmp, {
       employeeNumber: nextEmpNum,
       firstName: nextFirstName,
       lastName: nextLastName,
@@ -3005,6 +3660,93 @@ async function startServer() {
       scheduleId: scheduleId ?? null,
     });
     res.json({ ok: true });
+  });
+
+  app.post('/api/employees/:id/face-enroll', requireAuth, requireHrOrAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const emp = db
+      .prepare(`
+        SELECT e.id, e.company_id, e.profile_id, e.face_photo_url, p.role
+        FROM employees e
+        LEFT JOIN profiles p ON p.id = e.profile_id
+        WHERE e.id = ? AND e.company_id = ?
+      `)
+      .get(req.params.id, actor.companyId) as any;
+    if (!emp) {
+      res.status(404).json({ error: 'Employee not found' });
+      return;
+    }
+    if (actor.role !== 'super_admin' && ['super_admin', 'hr_admin'].includes(String(emp.role || ''))) {
+      res.status(403).json({ error: 'Only a System Admin can update Face ID for HR or System Admin accounts' });
+      return;
+    }
+    const { descriptor, photoUrl } = req.body || {};
+    const parsedDescriptor = parseFaceDescriptor(descriptor);
+    if (!parsedDescriptor) {
+      res.status(400).json({ error: 'A valid 128-point Face ID scan is required.' });
+      return;
+    }
+    const safePhoto = photoUrl !== undefined && photoUrl !== null ? isSafeImageDataUrl(photoUrl) : null;
+    if (photoUrl && !safePhoto) {
+      res.status(400).json({ error: 'Invalid reference photo format. Use a JPEG, PNG, or WebP selfie under 500 KB.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const nextPhoto = safePhoto || emp.face_photo_url || null;
+    db.prepare(`
+      UPDATE employees
+      SET face_descriptor = ?, face_photo_url = ?, face_enrolled_at = ?,
+          profile_photo_url = COALESCE(?, profile_photo_url)
+      WHERE id = ? AND company_id = ?
+    `).run(JSON.stringify(parsedDescriptor), nextPhoto, nowIso, safePhoto, emp.id, actor.companyId);
+
+    if (safePhoto && emp.profile_id) {
+      db.prepare('UPDATE profiles SET avatar_url = ?, updated_at = datetime(\'now\') WHERE id = ? AND company_id = ?').run(
+        safePhoto,
+        emp.profile_id,
+        actor.companyId
+      );
+    }
+
+    recordAudit(actor, 'FACE_ID_ENROLLED_BY_ADMIN', 'employee', emp.id, null, {
+      face_enrolled_at: nowIso,
+      has_photo: Boolean(nextPhoto),
+    });
+    scheduleSupabaseSync();
+    res.json({
+      ok: true,
+      face_enrolled: true,
+      face_enrolled_at: nowIso,
+      face_photo_url: nextPhoto,
+    });
+  });
+
+  app.delete('/api/employees/:id/face-id', requireAuth, requireHrOrAdmin, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const emp = db
+      .prepare(`
+        SELECT e.id, e.company_id, e.face_enrolled_at, p.role
+        FROM employees e
+        LEFT JOIN profiles p ON p.id = e.profile_id
+        WHERE e.id = ? AND e.company_id = ?
+      `)
+      .get(req.params.id, actor.companyId) as any;
+    if (!emp) {
+      res.status(404).json({ error: 'Employee not found' });
+      return;
+    }
+    if (actor.role !== 'super_admin' && ['super_admin', 'hr_admin'].includes(String(emp.role || ''))) {
+      res.status(403).json({ error: 'Only a System Admin can reset Face ID for HR or System Admin accounts' });
+      return;
+    }
+    db.prepare(`
+      UPDATE employees
+      SET face_descriptor = NULL, face_photo_url = NULL, face_enrolled_at = NULL
+      WHERE id = ? AND company_id = ?
+    `).run(emp.id, actor.companyId);
+    recordAudit(actor, 'FACE_ID_RESET', 'employee', emp.id, { face_enrolled_at: emp.face_enrolled_at }, { face_enrolled: false });
+    scheduleSupabaseSync();
+    res.json({ ok: true, face_enrolled: false });
   });
 
   app.post('/api/branches', requireAuth, requireHrOrAdmin, (req: AuthedRequest, res) => {
@@ -3399,6 +4141,10 @@ async function startServer() {
   app.patch('/api/policies', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const p = req.body || {};
+    const clampedFaceThreshold =
+      p.face_match_threshold !== undefined && Number.isFinite(Number(p.face_match_threshold))
+        ? Math.min(0.75, Math.max(0.35, Number(Number(p.face_match_threshold).toFixed(2))))
+        : null;
     db.prepare(`
       UPDATE payroll_policies SET
         company_name = COALESCE(?, company_name),
@@ -3408,6 +4154,8 @@ async function startServer() {
         require_registered_device = COALESCE(?, require_registered_device),
         geofence_strict_mode = COALESCE(?, geofence_strict_mode),
         min_liveness_motion_score = COALESCE(?, min_liveness_motion_score),
+        require_face_match = COALESCE(?, require_face_match),
+        face_match_threshold = COALESCE(?, face_match_threshold),
         night_diff_rate_percent = COALESCE(?, night_diff_rate_percent),
         overtime_rate_percent = COALESCE(?, overtime_rate_percent)
       WHERE company_id = ?
@@ -3419,6 +4167,8 @@ async function startServer() {
       p.require_registered_device !== undefined ? (p.require_registered_device ? 1 : 0) : null,
       p.geofence_strict_mode !== undefined ? (p.geofence_strict_mode ? 1 : 0) : null,
       p.min_liveness_motion_score ?? null,
+      p.require_face_match !== undefined ? (p.require_face_match ? 1 : 0) : null,
+      clampedFaceThreshold,
       p.night_diff_rate_percent ?? null,
       p.overtime_rate_percent ?? null,
       actor.companyId
@@ -3427,6 +4177,7 @@ async function startServer() {
       db.prepare('UPDATE companies SET name = ? WHERE id = ?').run(String(p.company_name).trim(), actor.companyId);
     }
     recordAudit(actor, 'UPDATE_POLICY', 'payroll_policy', actor.companyId, null, p);
+    scheduleSupabaseSync();
     res.json({ ok: true });
   });
 

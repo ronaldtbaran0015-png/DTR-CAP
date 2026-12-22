@@ -44,6 +44,10 @@ function suggestCompanyCode(name: string): string {
 export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKiosk }) => {
   const [workspaceOption, setWorkspaceOption] = useState<'connect' | 'create'>('connect');
   const [allowSelfRegistration, setAllowSelfRegistration] = useState<boolean>(false);
+  const [canProvisionCompany, setCanProvisionCompany] = useState<boolean>(false);
+  const [setupRequired, setSetupRequired] = useState<boolean>(false);
+  const [provisioningKeyRequired, setProvisioningKeyRequired] = useState<boolean>(false);
+  const [setupKey, setSetupKey] = useState<string>('');
   const [checkingRegStatus, setCheckingRegStatus] = useState<boolean>(true);
   const [activeView, setActiveView] = useState<'auth' | 'about'>('auth');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -93,15 +97,24 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
       .then((res) => {
         if (!active || !res) return;
         const allowed = Boolean(res.allowSelfRegistration);
+        const keyReq = Boolean(res.provisioningKeyRequired);
+        const needsSetup = Boolean(res.setupRequired);
+        const canProv = Boolean(res.canProvisionCompany ?? (allowed || keyReq));
         setAllowSelfRegistration(allowed);
-        if (allowed) {
+        setSetupRequired(needsSetup);
+        setProvisioningKeyRequired(keyReq);
+        setCanProvisionCompany(canProv);
+        if (needsSetup && !keyReq) {
           setWorkspaceOption('create');
         } else {
           setWorkspaceOption('connect');
         }
       })
       .catch(() => {
-        if (active) setAllowSelfRegistration(false);
+        if (active) {
+          setAllowSelfRegistration(false);
+          setCanProvisionCompany(false);
+        }
       })
       .finally(() => {
         if (active) setCheckingRegStatus(false);
@@ -185,10 +198,19 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
       setError('Company Code must be 3–24 characters using letters, numbers, or hyphens');
       return;
     }
+    if (provisioningKeyRequired && !setupKey.trim()) {
+      setError('Owner Setup Key is required to initialize the company workspace.');
+      return;
+    }
     setLoading(true);
     try {
+      const headers: Record<string, string> = {};
+      if (setupKey.trim()) {
+        headers['x-provisioning-key'] = setupKey.trim();
+      }
       const data = await apiFetch<{ token: string; user: AuthUser }>('/api/companies/register', {
         method: 'POST',
+        headers,
         body: JSON.stringify({
           companyName: newCompanyName,
           companyCode: normalizedCode,
@@ -200,6 +222,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
           password: adminPassword,
         }),
       });
+      setSetupKey('');
       try {
         localStorage.setItem(LAST_COMPANY_KEY, data.user.companyCode);
       } catch {
@@ -475,10 +498,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
             </div>
           </div>
         ) : (
-          /* Default View: Login only once registered; initial setup only when no company exists */
-          <div className={`w-full min-w-0 mx-auto ${allowSelfRegistration && workspaceOption === 'create' ? 'max-w-xl' : 'max-w-lg'} space-y-4`}>
+          /* Default View: Login first; New Company tab shown during first-run OR when Owner Setup Key is configured */
+          <div className={`w-full min-w-0 mx-auto ${canProvisionCompany && workspaceOption === 'create' ? 'max-w-xl' : 'max-w-lg'} space-y-4`}>
             <div className="w-full min-w-0 bg-white text-slate-900 rounded-2xl border border-slate-200 p-4 sm:p-7 shadow-xl">
-              {allowSelfRegistration && (
+              {canProvisionCompany && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 sm:gap-2 p-1.5 rounded-xl bg-slate-100 mb-6">
                   <button
                     type="button"
@@ -511,7 +534,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
                     }`}
                   >
                     <PlusCircle className="w-4 h-4 text-emerald-700 shrink-0" />
-                    Initial Setup
+                    {provisioningKeyRequired
+                      ? 'New Company (Key)'
+                      : setupRequired
+                        ? 'Initial Setup'
+                        : 'New Company'}
                   </button>
                 </div>
               )}
@@ -528,7 +555,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
             </div>
           )}
 
-          {(!allowSelfRegistration || workspaceOption === 'connect') ? (
+          {(!canProvisionCompany || workspaceOption === 'connect') ? (
             <div className="min-w-0">
               <div className="flex items-start justify-between gap-3 mb-5">
                 <div className="min-w-0">
@@ -836,6 +863,28 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
                   </div>
                 </div>
 
+                {provisioningKeyRequired ? (
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                    <label className="block text-xs font-semibold text-slate-800">Owner Setup Key (Required)</label>
+                    <input
+                      type="password"
+                      required
+                      value={setupKey}
+                      onChange={(e) => setSetupKey(e.target.value)}
+                      autoComplete="off"
+                      className="w-full px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-mono focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                      placeholder="Enter COMPANY_PROVISIONING_KEY"
+                    />
+                    <p className="text-[11px] text-slate-500">
+                      Each company gets its own isolated workspace, Company Code, System Admin, employees, and attendance records. Only operators with the Owner Setup Key can add new companies.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-relaxed">
+                    <strong>Multi-company tip:</strong> After creating the first company, public setup locks automatically. Set <span className="font-mono font-semibold">COMPANY_PROVISIONING_KEY</span> in Secrets to securely add more separate companies (e.g. LGU Bato, TESDA) anytime—each with its own isolated admin and data.
+                  </div>
+                )}
+
                 <p className="text-xs text-slate-500">
                   Share your <span className="font-mono font-semibold text-slate-700">{newCompanyCode || 'COMPANY-CODE'}</span> with HR, Managers, Employees, and lobby kiosks so they can connect from any device.
                 </p>
@@ -853,9 +902,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onLaunchKio
           )}
             </div>
 
-            {!checkingRegStatus && !allowSelfRegistration && (
+            {!checkingRegStatus && !canProvisionCompany && !allowSelfRegistration && (
               <p className="text-center text-[11px] text-slate-400">
-                Company registration is locked for security. Contact your System Admin to request an account.
+                New company provisioning is locked. Contact the platform owner or set <span className="font-mono">COMPANY_PROVISIONING_KEY</span> in Secrets to add another isolated company workspace.
               </p>
             )}
 

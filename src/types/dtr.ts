@@ -105,6 +105,9 @@ export interface Employee {
   schedule_id?: string;
   schedule_name?: string;
   profile_photo_url: string | null;
+  face_enrolled?: number | boolean;
+  face_enrolled_at?: string | null;
+  face_photo_url?: string | null;
   leave_balance_days: number;
   allow_field_exception: number | boolean;
   employment_status: 'active' | 'on_leave' | 'suspended' | 'resigned';
@@ -179,6 +182,11 @@ export interface AttendanceFlag {
   frame_pose_url: string | null;
   liveness_motion_score: number;
   geofence_distance_meters: number | null;
+  face_match_status?: 'matched' | 'mismatch' | 'no_face' | 'not_enrolled' | null;
+  face_match_score?: number | null;
+  face_distance?: number | null;
+  face_photo_url?: string | null;
+  late_minutes?: number;
   device_label: string | null;
   review_notes: string | null;
   reviewed_at: string | null;
@@ -267,6 +275,8 @@ export interface PayrollPolicy {
   regular_holiday_multiplier: number;
   special_holiday_multiplier: number;
   auto_backup_interval_minutes: number;
+  require_face_match?: number | boolean;
+  face_match_threshold?: number;
 }
 
 export interface AuditLog {

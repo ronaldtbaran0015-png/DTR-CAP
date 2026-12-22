@@ -13,6 +13,75 @@ export interface SendEmailResult {
   error?: string;
 }
 
+interface LastDeliveryStatus {
+  at: string;
+  ok: boolean;
+  httpStatus?: number;
+  error?: string;
+}
+
+let lastDeliveryStatus: LastDeliveryStatus | null = null;
+
+const FREE_MAIL_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'yahoo.com',
+  'yahoo.com.ph',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'icloud.com',
+  'aol.com',
+  'proton.me',
+  'protonmail.com',
+]);
+
+const DEFAULT_FROM = 'CAPT.DTR <onboarding@resend.dev>';
+
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw.trim().replace(/^["']|["']$/g, '').trim();
+}
+
+function extractEmailDomain(fromValue: string): string {
+  const angleMatch = fromValue.match(/<([^>]+)>/);
+  const address = (angleMatch ? angleMatch[1] : fromValue).trim().toLowerCase();
+  const atIdx = address.lastIndexOf('@');
+  return atIdx >= 0 ? address.slice(atIdx + 1) : '';
+}
+
+function resolveSenderAddress(): {
+  from: string;
+  emailFromSet: boolean;
+  fellBackFromConsumerDomain: boolean;
+  configuredSender: string;
+} {
+  const configuredSender = cleanEnvValue(process.env.EMAIL_FROM);
+  if (!configuredSender) {
+    return {
+      from: DEFAULT_FROM,
+      emailFromSet: false,
+      fellBackFromConsumerDomain: false,
+      configuredSender: '',
+    };
+  }
+  const domain = extractEmailDomain(configuredSender);
+  if (!domain || FREE_MAIL_DOMAINS.has(domain)) {
+    return {
+      from: DEFAULT_FROM,
+      emailFromSet: true,
+      fellBackFromConsumerDomain: true,
+      configuredSender,
+    };
+  }
+  return {
+    from: configuredSender,
+    emailFromSet: true,
+    fellBackFromConsumerDomain: false,
+    configuredSender,
+  };
+}
+
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -23,16 +92,131 @@ function escapeHtml(value: string): string {
 }
 
 export function isResendConfigured(): boolean {
-  return Boolean(process.env.RESEND_API_KEY?.trim());
+  return Boolean(cleanEnvValue(process.env.RESEND_API_KEY));
+}
+
+export function getLastEmailDeliveryStatus(): LastDeliveryStatus | null {
+  return lastDeliveryStatus;
+}
+
+export async function checkResendConfiguration(): Promise<{
+  configured: boolean;
+  keyPrefixValid: boolean;
+  emailFromSet: boolean;
+  effectiveSender: string;
+  fellBackFromConsumerDomain: boolean;
+  keyStatus: 'missing' | 'valid_full' | 'valid_sending_only' | 'invalid' | 'error';
+  detail: string;
+  lastDelivery: LastDeliveryStatus | null;
+}> {
+  const apiKey = cleanEnvValue(process.env.RESEND_API_KEY);
+  const senderInfo = resolveSenderAddress();
+
+  if (!apiKey) {
+    return {
+      configured: false,
+      keyPrefixValid: false,
+      emailFromSet: senderInfo.emailFromSet,
+      effectiveSender: senderInfo.from,
+      fellBackFromConsumerDomain: senderInfo.fellBackFromConsumerDomain,
+      keyStatus: 'missing',
+      detail: 'RESEND_API_KEY is not set in server Secrets.',
+      lastDelivery: lastDeliveryStatus,
+    };
+  }
+
+  const keyPrefixValid = apiKey.startsWith('re_');
+  const fallbackNote = senderInfo.fellBackFromConsumerDomain
+    ? ' EMAIL_FROM used a public email domain (e.g. gmail.com), which Resend cannot verify — automatically using onboarding@resend.dev instead.'
+    : '';
+
+  try {
+    const resp = await fetch('https://api.resend.com/domains', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    const text = await resp.text().catch(() => '');
+
+    if (resp.ok) {
+      let verifiedCount = 0;
+      try {
+        const parsed = JSON.parse(text) as { data?: Array<{ status?: string }> };
+        verifiedCount = (parsed.data || []).filter((d) => d.status === 'verified').length;
+      } catch {
+        // ignore parse failure
+      }
+      return {
+        configured: true,
+        keyPrefixValid,
+        emailFromSet: senderInfo.emailFromSet,
+        effectiveSender: senderInfo.from,
+        fellBackFromConsumerDomain: senderInfo.fellBackFromConsumerDomain,
+        keyStatus: 'valid_full',
+        detail:
+          (verifiedCount > 0
+            ? `Resend key valid (${verifiedCount} verified domain${verifiedCount === 1 ? '' : 's'}).`
+            : 'Resend key valid (no verified domain yet; onboarding@resend.dev only sends to your own Resend account email).') +
+          fallbackNote,
+        lastDelivery: lastDeliveryStatus,
+      };
+    }
+
+    if (resp.status === 401 && /restricted to only send/i.test(text)) {
+      return {
+        configured: true,
+        keyPrefixValid,
+        emailFromSet: senderInfo.emailFromSet,
+        effectiveSender: senderInfo.from,
+        fellBackFromConsumerDomain: senderInfo.fellBackFromConsumerDomain,
+        keyStatus: 'valid_sending_only',
+        detail: 'Resend Sending-access key is valid.' + fallbackNote,
+        lastDelivery: lastDeliveryStatus,
+      };
+    }
+
+    return {
+      configured: true,
+      keyPrefixValid,
+      emailFromSet: senderInfo.emailFromSet,
+      effectiveSender: senderInfo.from,
+      fellBackFromConsumerDomain: senderInfo.fellBackFromConsumerDomain,
+      keyStatus: resp.status === 401 || resp.status === 403 ? 'invalid' : 'error',
+      detail: `Resend returned HTTP ${resp.status}.` + fallbackNote,
+      lastDelivery: lastDeliveryStatus,
+    };
+  } catch (err) {
+    return {
+      configured: true,
+      keyPrefixValid,
+      emailFromSet: senderInfo.emailFromSet,
+      effectiveSender: senderInfo.from,
+      fellBackFromConsumerDomain: senderInfo.fellBackFromConsumerDomain,
+      keyStatus: 'error',
+      detail: (err instanceof Error ? err.message : 'Unable to reach Resend API') + fallbackNote,
+      lastDelivery: lastDeliveryStatus,
+    };
+  }
 }
 
 export async function sendPasswordResetEmail(params: PasswordResetEmailParams): Promise<SendEmailResult> {
-  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const apiKey = cleanEnvValue(process.env.RESEND_API_KEY);
   if (!apiKey) {
+    lastDeliveryStatus = {
+      at: new Date().toISOString(),
+      ok: false,
+      error: 'RESEND_API_KEY is not configured',
+    };
     return { configured: false, sent: false, error: 'RESEND_API_KEY is not configured' };
   }
 
-  const from = process.env.EMAIL_FROM?.trim() || 'CAPT.DTR <onboarding@resend.dev>';
+  const senderInfo = resolveSenderAddress();
+  if (senderInfo.fellBackFromConsumerDomain) {
+    console.warn(
+      '[Resend] EMAIL_FROM uses an unverifiable consumer email domain; falling back to onboarding@resend.dev.'
+    );
+  }
+  const from = senderInfo.from;
   const expiresInMinutes = params.expiresInMinutes ?? 15;
   const recipientName = params.fullName?.trim() || 'there';
 
@@ -113,19 +297,29 @@ export async function sendPasswordResetEmail(params: PasswordResetEmailParams): 
 
     if (!response.ok) {
       const errBody = await response.text().catch(() => '');
-      return {
-        configured: true,
-        sent: false,
-        error: `HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 240)}` : ''}`,
+      const message = `HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 240)}` : ''}`;
+      lastDeliveryStatus = {
+        at: new Date().toISOString(),
+        ok: false,
+        httpStatus: response.status,
+        error: message,
       };
+      return { configured: true, sent: false, error: message };
     }
 
+    lastDeliveryStatus = {
+      at: new Date().toISOString(),
+      ok: true,
+      httpStatus: response.status,
+    };
     return { configured: true, sent: true };
   } catch (err) {
-    return {
-      configured: true,
-      sent: false,
-      error: err instanceof Error ? err.message : 'Network error sending email',
+    const message = err instanceof Error ? err.message : 'Network error sending email';
+    lastDeliveryStatus = {
+      at: new Date().toISOString(),
+      ok: false,
+      error: message,
     };
+    return { configured: true, sent: false, error: message };
   }
 }

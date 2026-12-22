@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, CheckCircle2, RefreshCw, AlertTriangle } from 'lucide-react';
+import { Camera, CheckCircle2, RefreshCw, AlertTriangle, ScanFace } from 'lucide-react';
+import { extractFaceDescriptorFromDataUrl } from '../lib/faceRecognition.ts';
 
 interface CameraPoseCaptureProps {
   posePrompt: string;
@@ -7,6 +8,9 @@ interface CameraPoseCaptureProps {
     frameNeutralUrl: string;
     framePoseUrl: string;
     livenessMotionScore: number;
+    faceDescriptor?: number[] | null;
+    faceDetected?: boolean;
+    faceConfidence?: number;
   }) => void | Promise<void>;
   onCancel: () => void;
   submitLabel?: string;
@@ -80,6 +84,7 @@ export const CameraPoseCapture: React.FC<CameraPoseCaptureProps> = ({
   const [step, setStep] = useState<'ready' | 'countdown' | 'done'>('ready');
   const [countdown, setCountdown] = useState(2);
   const [submitting, setSubmitting] = useState(false);
+  const [verifyingFace, setVerifyingFace] = useState(false);
 
   useEffect(() => {
     let mounted = true;
@@ -212,11 +217,37 @@ export const CameraPoseCapture: React.FC<CameraPoseCaptureProps> = ({
     frameNeutralUrl: string;
     framePoseUrl: string;
     livenessMotionScore: number;
+    skipFaceExtract?: boolean;
   }) => {
     setSubmitting(true);
     setCameraError(null);
+    let faceDescriptor: number[] | null = null;
+    let faceDetected = false;
+    let faceConfidence = 0;
+
+    if (!payload.skipFaceExtract && payload.frameNeutralUrl) {
+      setVerifyingFace(true);
+      try {
+        const detection = await extractFaceDescriptorFromDataUrl(payload.frameNeutralUrl);
+        faceDetected = detection.found;
+        faceDescriptor = detection.descriptor;
+        faceConfidence = detection.confidence;
+      } catch {
+        // If face model cannot run (e.g. legacy browser/offline cold start), let server decide gracefully
+      } finally {
+        setVerifyingFace(false);
+      }
+    }
+
     try {
-      await onCaptured(payload);
+      await onCaptured({
+        frameNeutralUrl: payload.frameNeutralUrl,
+        framePoseUrl: payload.framePoseUrl,
+        livenessMotionScore: payload.livenessMotionScore,
+        faceDescriptor,
+        faceDetected,
+        faceConfidence,
+      });
     } catch (err: any) {
       setStep('ready');
       setCameraError(err?.message || 'Could not save attendance photo. Try again.');
@@ -293,6 +324,7 @@ export const CameraPoseCapture: React.FC<CameraPoseCaptureProps> = ({
       frameNeutralUrl: f1,
       framePoseUrl: f2,
       livenessMotionScore: spoofStillPhoto ? 0.3 : 5.2,
+      skipFaceExtract: true,
     });
   };
 
@@ -384,7 +416,11 @@ export const CameraPoseCapture: React.FC<CameraPoseCaptureProps> = ({
             onClick={handleStartLiveCapture}
             className="flex-1 py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
           >
-            {submitting ? (
+            {verifyingFace ? (
+              <>
+                <ScanFace className="w-4 h-4 animate-pulse" /> Verifying Face ID…
+              </>
+            ) : submitting ? (
               <>
                 <RefreshCw className="w-4 h-4 animate-spin" /> Saving selfie &amp; attendance…
               </>
@@ -409,7 +445,11 @@ export const CameraPoseCapture: React.FC<CameraPoseCaptureProps> = ({
             onClick={() => photoInputRef.current?.click()}
             className="w-full py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
           >
-            {submitting ? (
+            {verifyingFace ? (
+              <>
+                <ScanFace className="w-4 h-4 animate-pulse" /> Verifying Face ID…
+              </>
+            ) : submitting ? (
               <>
                 <RefreshCw className="w-4 h-4 animate-spin" /> Saving selfie &amp; attendance…
               </>

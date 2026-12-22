@@ -143,6 +143,9 @@ export function initializeDatabase() {
       branch_id TEXT NOT NULL REFERENCES branches(id),
       pin_hash TEXT NOT NULL,
       profile_photo_url TEXT,
+      face_descriptor TEXT,
+      face_photo_url TEXT,
+      face_enrolled_at TEXT,
       leave_balance_days REAL NOT NULL DEFAULT 15.0,
       allow_field_exception INTEGER NOT NULL DEFAULT 0,
       employment_status TEXT NOT NULL DEFAULT 'active' CHECK (employment_status IN ('active', 'on_leave', 'suspended', 'resigned')),
@@ -227,6 +230,9 @@ export function initializeDatabase() {
       latitude REAL,
       longitude REAL,
       geofence_distance_meters INTEGER,
+      face_match_status TEXT,
+      face_match_score REAL,
+      face_distance REAL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -325,7 +331,9 @@ export function initializeDatabase() {
       overtime_rate_percent REAL NOT NULL DEFAULT 125.0,
       regular_holiday_multiplier REAL NOT NULL DEFAULT 2.0,
       special_holiday_multiplier REAL NOT NULL DEFAULT 1.3,
-      auto_backup_interval_minutes INTEGER NOT NULL DEFAULT 30
+      auto_backup_interval_minutes INTEGER NOT NULL DEFAULT 30,
+      require_face_match INTEGER NOT NULL DEFAULT 1,
+      face_match_threshold REAL NOT NULL DEFAULT 0.55
     );
 
     CREATE TABLE IF NOT EXISTS audit_logs (
@@ -377,7 +385,26 @@ export function initializeDatabase() {
 
   migrateSingleTenantToMultiTenant();
   ensureWorkScheduleColumns();
+  ensureFaceIdColumns();
   ensureEnvAdminSeed();
+}
+
+function ensureFaceIdColumns() {
+  const migrations: Array<[string, string, string]> = [
+    ['employees', 'face_descriptor', `ALTER TABLE employees ADD COLUMN face_descriptor TEXT;`],
+    ['employees', 'face_photo_url', `ALTER TABLE employees ADD COLUMN face_photo_url TEXT;`],
+    ['employees', 'face_enrolled_at', `ALTER TABLE employees ADD COLUMN face_enrolled_at TEXT;`],
+    ['attendance_evidence', 'face_match_status', `ALTER TABLE attendance_evidence ADD COLUMN face_match_status TEXT;`],
+    ['attendance_evidence', 'face_match_score', `ALTER TABLE attendance_evidence ADD COLUMN face_match_score REAL;`],
+    ['attendance_evidence', 'face_distance', `ALTER TABLE attendance_evidence ADD COLUMN face_distance REAL;`],
+    ['payroll_policies', 'require_face_match', `ALTER TABLE payroll_policies ADD COLUMN require_face_match INTEGER NOT NULL DEFAULT 1;`],
+    ['payroll_policies', 'face_match_threshold', `ALTER TABLE payroll_policies ADD COLUMN face_match_threshold REAL NOT NULL DEFAULT 0.55;`],
+  ];
+  for (const [table, col, sql] of migrations) {
+    if (!hasColumn(table, col)) {
+      db.exec(sql);
+    }
+  }
 }
 
 export function getOrCreateSecret(key: string): string {
